@@ -1,0 +1,8 @@
+.env*
+*.csv
+*.txt
+report*/
+summary.json
+/go/ip-intel
+/go/ip-intelligence
+/rust/target/
