@@ -1,0 +1,9 @@
+**
+!mise.toml
+!docker/
+!docker/build.sh
+!rust/
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/src/
+!rust/src/**/*.rs

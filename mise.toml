@@ -1,0 +1,5 @@
+[tools]
+go = "1.27.5"
+rust = "1.100.1"
+zig = "0.17.1"
+"cargo:cargo-zigbuild" = "0.25.0"

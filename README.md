@@ -7,13 +7,20 @@ Ferramentas independentes para enriquecer endereços IPv4 e IPv6 com dados do [I
 | [CLI Go](go/) | Analisar eventos em lote e comparar duas amostras | Relatórios CSV e JSON |
 | [API Rust](rust/) | Consultar um IP por vez a partir de outro serviço | JSON com cache em memória |
 
+## Ambiente e estrutura
+
+Na raiz, revise o [`mise.toml`](mise.toml), execute `mise trust` e `mise install`. Com o mise ativado no shell, `go version` deve mostrar **1.27.5** e `rustc --version`, **1.100.1**. Sem ativação, use `mise exec --` antes de cada comando.
+
+- `go/cmd/ip-intel` inicia a CLI. `go/internal` separa a execução (`app`), leitura (`input`), cliente HTTP (`ipinfo`) e saída (`report`).
+- `rust/src/main.rs` inicia a API. `lib.rs` monta o serviço; `config`, `router`, `handlers`, `ip`, `provider` e `singleflight` separam configuração, rotas, validação e consultas.
+
 ## Experimente sem token
 
 Com Go 1.27.5 ou superior, execute na raiz do repositório:
 
 ```sh
 cd go
-go build -o ip-intel .
+go build -o ip-intel ./cmd/ip-intel
 printf 'ip\n8.8.8.8\n1.1.1.1\n::ffff:8.8.8.8\n127.0.0.1\n' > exemplo.csv
 ./ip-intel -input exemplo.csv -dry-run
 ```
@@ -50,7 +57,7 @@ Use um diretório por execução: arquivos de mesmo nome são substituídos. Em 
 
 ### API Rust
 
-Use Rust estável com suporte à edição 2024. Configure `IPINFO_TOKEN` e uma `SERVICE_API_KEY` aleatória de pelo menos 32 caracteres ASCII visíveis, compartilhada com o cliente. Exemplo em Bash, a partir da raiz:
+Use Rust 1.100.1 com compilador C e CMake para o backend TLS. Configure `IPINFO_TOKEN` e uma `SERVICE_API_KEY` aleatória de pelo menos 32 caracteres ASCII visíveis, compartilhada com o cliente. Exemplo em Bash, a partir da raiz:
 
 ```bash
 cd rust
@@ -77,12 +84,50 @@ curl -fsS -H "Authorization: Bearer $SERVICE_API_KEY" http://127.0.0.1:8080/v1/i
 | Variável | Padrão |
 |---|---|
 | `IPINFO_PLAN` | `lite` |
-| `LISTEN_ADDR` | `127.0.0.1:8080` |
+| `LISTEN_ADDR` | Tem prioridade sobre `PORT`; sem ambos, `127.0.0.1:8080` |
+| `PORT` | Quando definida, escuta em `0.0.0.0:PORT` |
 | `CACHE_TTL_SECONDS` | `21600` |
 | `CACHE_MAX_ENTRIES` | `50000` |
 | `MAX_CONCURRENT_LOOKUPS` | `16` |
 
-Consultas simultâneas para o mesmo IP compartilham a busca. O cache é local ao processo e não guarda erros. O limite de concorrência não controla gastos por segundo ou por consumidor. Mantenha o serviço em rede privada; use TLS fora de localhost e evite registrar URLs com IPs ou cabeçalhos de autorização.
+### Consultas simultâneas
+
+Na API, chamadas para o mesmo IP normalizado compartilham uma requisição HTTP e uma vaga de concorrência. Se um cliente desconectar, os demais continuam. Quando o último sai, a busca pendente é descartada. Erros são compartilhados só durante a chamada; apenas sucessos entram no cache local.
+
+No Go, o mesmo cliente agrupa lotes simultâneos com o mesmo conjunto de IPs, independentemente da ordem, inclusive nas retentativas. Cada chamador pode cancelar sua espera; a operação compartilhada tem prazo de 90 segundos. A CLI processa lotes sequencialmente e já deduplica as entradas antes de enviá-las. Nenhum dos mecanismos agrupa processos ou réplicas diferentes.
+
+## Implantar a API
+
+O [Dockerfile](Dockerfile) usa a raiz do repositório como contexto. O builder roda na arquitetura da máquina de build. O [script de compilação](docker/build.sh) usa `cargo build` para a arquitetura nativa e `cargo zigbuild` para cruzar entre `linux/amd64` e `linux/arm64`. O mise fornece Rust, Zig e cargo-zigbuild nas versões do projeto. O `rust-version` em `rust/Cargo.toml` é o mínimo compatível.
+
+A camada de dependências usa `Cargo.lock` e é reutilizada em alterações restritas ao código. O alvo GNU usa a glibc 2.41 do Debian trixie. A etapa final apenas copia o binário e o pacote de certificados, sem executar comandos da arquitetura de destino. Não precisa de QEMU para construir a imagem. O serviço roda sem root.
+
+Cadastre `IPINFO_TOKEN` e `SERVICE_API_KEY` no ambiente de execução, nunca no build. Use TLS e limite o acesso ao serviço. Evite registrar URLs com IPs ou cabeçalhos de autorização.
+
+**Railway:** selecione a raiz do repositório e use [`railway.toml`](railway.toml). Deixe `LISTEN_ADDR` ausente para usar a porta fornecida pela plataforma. O health check é `GET /healthz`.
+
+**VPS via Uirapuru:** o Dalaran é ARM64. Na máquina de desenvolvimento, a partir da raiz, valide o build com `docker buildx build --platform linux/arm64 --load -t ip-intelligence:arm64 .`. Para publicar no GHCR, registre as alterações em um commit, autentique o Docker no registry e execute em Bash:
+
+```bash
+TAG=$(git rev-parse HEAD)
+docker buildx build --platform linux/arm64 --push -t "ghcr.io/lucaswilliameufrasio/ip-intelligence:$TAG" .
+```
+
+Para servir também hosts x86-64 com a mesma tag, use `--platform linux/amd64,linux/arm64` no comando de publicação. A VPS apenas baixa e executa a imagem.
+
+1. O [`uirapuru.toml`](uirapuru.toml) usa o target `default` e não cria rota pública. O hub exige o nome de um cluster existente: se o seu não se chama `default`, ajuste `cluster`. Troque `latest` pela tag publicada.
+2. Configure as duas variáveis `secure` no hub e conceda acesso à imagem se o pacote for privado. Ajuste `IPINFO_PLAN` conforme a assinatura.
+3. Valide com `uirapuru-validate uirapuru.toml`. Confira o plano no hub e acione o deploy manual. O [Compose](compose.uirapuru.yaml) expõe a porta 8080 na rede interna, sem publicar uma porta no host.
+
+Se precisar de acesso pelo gateway, acrescente `gateway = "nome-do-gateway"` em `[target.default]` e inclua uma rota no fim do arquivo, usando seu domínio:
+
+```toml
+[[service.route]]
+host = "ip-intelligence.example.com"
+path_prefix = "/"
+port = 8080
+edge = "required"
+```
 
 ## Como interpretar
 
@@ -95,6 +140,6 @@ A classificação reflete o momento da consulta, não necessariamente o do event
 Os testes usam servidores HTTP locais e dados sintéticos. Não exigem credenciais do IPinfo.
 
 ```sh
-(cd go && gofmt -l . && go vet ./... && go test -race ./... && go build -o ip-intel .)
+(cd go && gofmt -l . && go vet ./... && go test -race ./... && go build -o ip-intel ./cmd/ip-intel)
 (cd rust && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo build --locked --release)
 ```

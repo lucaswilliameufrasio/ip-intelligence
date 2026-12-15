@@ -1,0 +1,20 @@
+version = 1
+
+# Uirapuru requires the name of an existing cluster for each target.
+[target.default]
+cluster = "default"
+
+[[service]]
+name = "ip-intelligence"
+compose = "compose.uirapuru.yaml"
+environment = "production"
+replicas = 1
+
+[[service.trigger]]
+kind = "manual"
+
+[service.env]
+TAG = { kind = "plain", value = "latest" }
+IPINFO_PLAN = { kind = "plain", value = "lite" }
+IPINFO_TOKEN = { kind = "secure" }
+SERVICE_API_KEY = { kind = "secure" }

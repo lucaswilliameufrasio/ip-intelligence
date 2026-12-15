@@ -1,0 +1,15 @@
+services:
+  ip-intelligence:
+    image: ghcr.io/lucaswilliameufrasio/ip-intelligence:${TAG:?set TAG}
+    expose:
+      - "8080"
+    environment:
+      PORT: "8080"
+      IPINFO_PLAN: ${IPINFO_PLAN:-lite}
+      IPINFO_TOKEN: ${IPINFO_TOKEN:?set IPINFO_TOKEN}
+      SERVICE_API_KEY: ${SERVICE_API_KEY:?set SERVICE_API_KEY}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

@@ -1,7 +1,8 @@
 .env*
 *.csv
 *.txt
-report*/
+/report*/
+/go/report*/
 summary.json
 /go/ip-intel
 /go/ip-intelligence
