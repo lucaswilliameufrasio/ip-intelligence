@@ -14,7 +14,7 @@ replicas = 1
 kind = "manual"
 
 [service.env]
-TAG = { kind = "plain", value = "latest" }
+TAG = { kind = "plain", value = "28727a95bb92e74f7838bc9e181978207f03907b" }
 IPINFO_PLAN = { kind = "plain", value = "lite" }
 REQUESTS_PER_MINUTE = { kind = "plain", value = "600" }
 IPINFO_TOKEN = { kind = "secure" }

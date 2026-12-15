@@ -1,4 +1,6 @@
 use super::*;
+#[path = "load_test.rs"]
+mod load_test;
 use crate::{
     config::valid_service_key,
     ip::parse_public,

@@ -72,14 +72,15 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS -H "Authorization: Bearer $SERVICE_API_KEY" http://127.0.0.1:8080/v1/ips/8.8.8.8
 ```
 
-`GET /healthz` retorna `ok` sem consultar o provedor. `GET /v1/ips/{ip}` retorna `ip`, `plan`, `observed_at`, `asn`, `as_name`, `as_domain`, `as_type`, `country_code`, `region`, `city`, `carrier`, indicadores `is_*`, `privacy_service`, `proxy_last_seen` e `proxy_percent_days_seen`.
+O [contrato OpenAPI 3.1](openapi.yaml) descreve parâmetros, respostas e exemplos. `GET /healthz` retorna `ok` sem consultar o provedor. `GET /v1/ips/{ip}` retorna IP, plano, horário, dados de rede e localização e indicadores de privacidade.
 
 | HTTP | Significado |
 |---|---|
 | 400 | Endereço inválido ou fora dos intervalos aceitos |
 | 401 | Chave ausente ou inválida |
+| 429 | Cota local do consumidor esgotada |
 | 502 | Falha do provedor ou dados indisponíveis |
-| 503 | Capacidade local esgotada ou limite do provedor atingido |
+| 503 | Capacidade local esgotada, circuito aberto ou limite do provedor atingido |
 
 | Variável | Padrão |
 |---|---|
@@ -89,6 +90,12 @@ curl -fsS -H "Authorization: Bearer $SERVICE_API_KEY" http://127.0.0.1:8080/v1/i
 | `CACHE_TTL_SECONDS` | `21600` |
 | `CACHE_MAX_ENTRIES` | `50000` |
 | `MAX_CONCURRENT_LOOKUPS` | `16` |
+| `REQUESTS_PER_MINUTE` | `600` por chave, por processo |
+| `ADDITIONAL_API_KEYS` | `[]` — array JSON de até 100 chaves distintas, com as mesmas regras da principal |
+
+Use uma chave adicional por consumidor e guarde o array como segredo. A janela de 60 segundos começa no início do serviço e reinicia na primeira chamada após expirar. Toda consulta autenticada conta, inclusive em cache e com IP inválido. `GET /metrics` exige a chave principal e expõe contadores Prometheus de consultas, falhas, cache, chamadas agrupadas, rejeições e tentativas HTTP, além da soma e contagem de latências. `ipintel_provider_attempts_total` inclui retentativas e não mede o saldo faturado pelo provedor. As métricas não incluem IPs ou credenciais.
+
+A API repete uma vez erros de conexão e respostas 5xx sem `Retry-After`, com espera variável de 50 a 199 ms. Não repete 429. Após cinco falhas consecutivas de comunicação, HTTP ou decodificação, o serviço suspende novas consultas externas por 30 segundos e admite uma tentativa de recuperação. Resultados já em cache continuam disponíveis.
 
 ### Consultas simultâneas
 
@@ -106,17 +113,18 @@ Cadastre `IPINFO_TOKEN` e `SERVICE_API_KEY` no ambiente de execução, nunca no 
 
 **Railway:** selecione a raiz do repositório e use [`railway.toml`](railway.toml). Deixe `LISTEN_ADDR` ausente para usar a porta fornecida pela plataforma. O health check é `GET /healthz`.
 
-**VPS via Uirapuru:** o Dalaran é ARM64. Na máquina de desenvolvimento, a partir da raiz, valide o build com `docker buildx build --platform linux/arm64 --load -t ip-intelligence:arm64 .`. Para publicar no GHCR, registre as alterações em um commit, autentique o Docker no registry e execute em Bash:
+**VPS via Uirapuru:** o Dalaran é ARM64. Na máquina de desenvolvimento, a partir da raiz, valide o build com `docker buildx build --platform linux/arm64 --load -t ip-intelligence:arm64 .`. Para publicar para AMD64 e ARM64 no GHCR, registre as alterações em um commit, autentique o Docker no registry e execute em Bash:
 
 ```bash
-TAG=$(git rev-parse HEAD)
-docker buildx build --platform linux/arm64 --push -t "ghcr.io/lucaswilliameufrasio/ip-intelligence:$TAG" .
+bash docker/publish.sh ghcr.io/lucaswilliameufrasio/ip-intelligence
 ```
 
-Para servir também hosts x86-64 com a mesma tag, use `--platform linux/amd64,linux/arm64` no comando de publicação. A VPS apenas baixa e executa a imagem.
+A imagem recebe a tag do SHA completo. O [workflow de publicação](.github/workflows/release.yml) usa o mesmo script em execução manual na `main` ou por tag `vX.Y.Z` (nesse caso acrescenta a tag de versão). A VPS apenas baixa e executa a imagem. O pacote GHCR tem visibilidade própria: autorize a leitura pelo cluster quando privado.
 
-1. O [`uirapuru.toml`](uirapuru.toml) usa o target `default` e não cria rota pública. O hub exige o nome de um cluster existente: se o seu não se chama `default`, ajuste `cluster`. Troque `latest` pela tag publicada.
-2. Configure as duas variáveis `secure` no hub e conceda acesso à imagem se o pacote for privado. Ajuste `IPINFO_PLAN` conforme a assinatura.
+Se o primeiro push ao GHCR foi feito fora do Actions, confira em **Package settings → Manage Actions access** se o repositório tem acesso de escrita ao pacote. O workflow usa o `GITHUB_TOKEN` do repositório.
+
+1. O [`uirapuru.toml`](uirapuru.toml) usa o target `default` e não cria rota pública. O hub exige o nome de um cluster existente: se o seu não se chama `default`, ajuste `cluster`. `TAG` aponta para uma imagem publicada. Para atualizar ou reverter, escolha o SHA publicado da versão desejada.
+2. Configure as duas variáveis `secure` no hub e conceda acesso à imagem se o pacote for privado. Ajuste `IPINFO_PLAN` conforme a assinatura. Para distribuir chaves por consumidor, declare também `ADDITIONAL_API_KEYS = { kind = "secure" }` em `[service.env]` e grave o array JSON no hub.
 3. Valide com `uirapuru-validate uirapuru.toml`. Confira o plano no hub e acione o deploy manual. O [Compose](compose.uirapuru.yaml) expõe a porta 8080 na rede interna, sem publicar uma porta no host.
 
 Se precisar de acesso pelo gateway, acrescente `gateway = "nome-do-gateway"` em `[target.default]` e inclua uma rota no fim do arquivo, usando seu domínio:
@@ -143,3 +151,16 @@ Os testes usam servidores HTTP locais e dados sintéticos. Não exigem credencia
 (cd go && gofmt -l . && go vet ./... && go test -race ./... && go build -o ip-intel ./cmd/ip-intel)
 (cd rust && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo build --locked --release)
 ```
+
+Para medir o comportamento com 16 clientes locais e um provedor simulado, execute `cargo test --locked --release local_load -- --ignored --nocapture` em `rust/`. O resultado inclui também os custos do gerador de carga e do simulador no mesmo processo. Não representa a capacidade da VPS.
+
+Referência de 15/12/2026: API `28727a9`, Linux AMD64, Ryzen 9 7900, Rust 1.100.1 em release, quatro workers Tokio e provedor HTTP local com atraso de 20 ms. Medianas de três execuções em loop fechado, sem erros. RSS observado ao fim dos cenários: 8,8 a 9,4 MiB para o processo inteiro. O limite por chave foi elevado apenas no teste.
+
+| Cenário | Consultas por execução | Chamadas ao provedor | req/s | p95 |
+|---|---:|---:|---:|---:|
+| 12 IPs pré-aquecidos, sem contar o aquecimento | 1.536 | 0 | 68.139 | 0,334 ms |
+| 16 rajadas de 16 consultas, um novo IP por rajada | 256 | 16 | 735 | 21,866 ms |
+
+### Verificação opcional com o IPinfo real
+
+Na raiz, com `IPINFO_TOKEN` e `IPINFO_PLAN` da assinatura no ambiente, execute `python3 scripts/check-ipinfo.py`. O script faz até duas consultas reais a `8.8.8.8` (individual e lote), sem retentativas, e verifica IP, ASN e país. Repita com as credenciais do outro plano para comparar Lite e pago. Essa verificação consome cota e não faz parte dos testes locais.
