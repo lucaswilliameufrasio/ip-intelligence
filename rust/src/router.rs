@@ -1,6 +1,6 @@
 use crate::{
     App,
-    handlers::{health, lookup},
+    handlers::{health, lookup, metrics},
 };
 use axum::{
     Router,
@@ -11,7 +11,7 @@ use axum::{
     routing::get,
 };
 async fn no_store_v1(request: Request, next: Next) -> Response {
-    let is_v1 = request.uri().path() == "/v1" || request.uri().path().starts_with("/v1/");
+    let is_v1 = request.uri().path() == "/metrics" || request.uri().path().starts_with("/v1/");
     let mut response = next.run(request).await;
     if is_v1 {
         response
@@ -24,6 +24,7 @@ async fn no_store_v1(request: Request, next: Next) -> Response {
 pub(crate) fn router(app: App) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/ips/{ip}", get(lookup))
         .layer(middleware::from_fn(no_store_v1))
         .with_state(app)

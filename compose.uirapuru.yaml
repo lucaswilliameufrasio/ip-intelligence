@@ -6,6 +6,8 @@ services:
     environment:
       PORT: "8080"
       IPINFO_PLAN: ${IPINFO_PLAN:-lite}
+      REQUESTS_PER_MINUTE: ${REQUESTS_PER_MINUTE:-600}
+      ADDITIONAL_API_KEYS: ${ADDITIONAL_API_KEYS:-[]}
       IPINFO_TOKEN: ${IPINFO_TOKEN:?set IPINFO_TOKEN}
       SERVICE_API_KEY: ${SERVICE_API_KEY:?set SERVICE_API_KEY}
     restart: unless-stopped

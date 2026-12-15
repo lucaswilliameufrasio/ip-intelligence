@@ -1,6 +1,8 @@
 mod config;
 mod handlers;
 mod ip;
+mod limits;
+mod metrics;
 mod provider;
 mod router;
 mod singleflight;
@@ -17,7 +19,8 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 struct App {
-    key: Arc<str>,
+    consumers: Arc<limits::Consumers>,
+    metrics: Arc<metrics::Metrics>,
     provider: Provider,
     cache: Cache<IpAddr, Value>,
     flights: SingleFlight,
@@ -25,9 +28,19 @@ struct App {
 
 impl App {
     fn new(config: Config, base: &str) -> Result<Self, reqwest::Error> {
+        let metrics = Arc::new(metrics::Metrics::default());
+        let mut keys = vec![config.key];
+        keys.extend(config.additional_keys);
         Ok(Self {
-            key: config.key.into(),
-            provider: Provider::new(config.token, config.plan, base, config.concurrency)?,
+            consumers: Arc::new(limits::Consumers::new(keys, config.requests_per_minute)),
+            provider: Provider::new(
+                config.token,
+                config.plan,
+                base,
+                config.concurrency,
+                metrics.clone(),
+            )?,
+            metrics,
             cache: Cache::builder()
                 .max_capacity(config.capacity)
                 .time_to_live(Duration::from_secs(config.ttl))
@@ -40,9 +53,13 @@ impl App {
         // Keep the group out of the future: an abandoned flight must not own itself.
         let provider = self.provider.clone();
         let cache = self.cache.clone();
+        let metrics = self.metrics.clone();
         self.flights
-            .run(ip, async move {
+            .run(ip, &self.metrics.coalesced, async move {
                 if let Some(value) = cache.get(&ip).await {
+                    metrics
+                        .cache_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(value);
                 }
                 let value = provider.fetch(ip).await?;

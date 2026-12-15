@@ -1,6 +1,11 @@
 use crate::ip::parse_public;
+use crate::{limits::Circuit, metrics::Metrics};
 use serde_json::{Value, json};
 use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    sync::{Mutex, atomic::Ordering::Relaxed},
+    time::Instant,
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -11,6 +16,8 @@ pub(crate) struct Provider {
     plan: Arc<str>,
     upstream_base: Arc<str>,
     permits: Arc<Semaphore>,
+    circuit: Arc<Mutex<Circuit>>,
+    metrics: Arc<Metrics>,
 }
 fn string(v: &Value, path: &str) -> String {
     v.pointer(path)
@@ -63,6 +70,7 @@ pub(crate) fn normalize(v: &Value, ip: IpAddr, plan: &str) -> Value {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Failure {
+    CircuitOpen,
     Busy,
     Upstream,
     RateLimited,
@@ -111,6 +119,7 @@ impl Provider {
         plan: String,
         base: &str,
         concurrency: usize,
+        metrics: Arc<Metrics>,
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: reqwest::Client::builder()
@@ -122,6 +131,8 @@ impl Provider {
             plan: plan.into(),
             upstream_base: base.into(),
             permits: Arc::new(Semaphore::new(concurrency)),
+            circuit: Arc::default(),
+            metrics,
         })
     }
     pub(crate) async fn fetch(&self, ip: IpAddr) -> Result<Value, Failure> {
@@ -130,21 +141,56 @@ impl Provider {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Failure::Busy)?;
+        let generation = self
+            .circuit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enter(Instant::now())
+            .ok_or_else(|| {
+                self.metrics.circuit_rejections.fetch_add(1, Relaxed);
+                Failure::CircuitOpen
+            })?;
+        let result = self.request(ip).await;
+        self.circuit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(
+                generation,
+                matches!(result, Err(Failure::Upstream | Failure::RateLimited)),
+                Instant::now(),
+            );
+        result
+    }
+
+    async fn request(&self, ip: IpAddr) -> Result<Value, Failure> {
         let endpoint = if self.plan.as_ref() == "lite" {
             "lite"
         } else {
             "lookup"
         };
-        let response = self
-            .http
-            .get(format!(
-                "{}/{endpoint}/{ip}",
-                self.upstream_base.trim_end_matches('/')
-            ))
-            .basic_auth(self.token.as_ref(), Some(""))
-            .send()
-            .await
-            .map_err(|_| Failure::Upstream)?;
+        let send = || {
+            self.metrics.attempts.fetch_add(1, Relaxed);
+            self.http
+                .get(format!(
+                    "{}/{endpoint}/{ip}",
+                    self.upstream_base.trim_end_matches('/')
+                ))
+                .basic_auth(self.token.as_ref(), Some(""))
+                .send()
+        };
+        let response = match send().await {
+            Ok(r) if !r.status().is_server_error() || r.headers().contains_key("retry-after") => r,
+            Err(e) if !e.is_connect() => return Err(Failure::Upstream),
+            _ => {
+                let jitter = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos()
+                    % 150;
+                tokio::time::sleep(Duration::from_millis(50 + u64::from(jitter))).await;
+                send().await.map_err(|_| Failure::Upstream)?
+            }
+        };
         if response.status().as_u16() == 429 {
             return Err(Failure::RateLimited);
         }

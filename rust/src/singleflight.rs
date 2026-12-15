@@ -1,6 +1,7 @@
 use crate::provider::Failure;
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -46,6 +47,7 @@ impl SingleFlight {
     pub(crate) async fn run(
         &self,
         ip: IpAddr,
+        followers: &AtomicU64,
         lookup: impl Future<Output = Lookup> + Send + 'static,
     ) -> Lookup {
         let flight = {
@@ -54,6 +56,9 @@ impl SingleFlight {
                 flight: Arc::new(lookup.boxed().shared()),
                 waiters: 0,
             });
+            if entry.waiters > 0 {
+                followers.fetch_add(1, Ordering::Relaxed);
+            }
             entry.waiters += 1;
             entry.flight.clone()
         };
@@ -73,12 +78,13 @@ impl SingleFlight {
 async fn last_disconnect_releases_pending_work() {
     let group = SingleFlight::default();
     let ip = "8.8.8.8".parse().unwrap();
-    let mut pending = Box::pin(group.run(ip, std::future::pending()));
+    let followers = AtomicU64::default();
+    let mut pending = Box::pin(group.run(ip, &followers, std::future::pending()));
     assert!(futures_util::poll!(&mut pending).is_pending());
     drop(pending);
     assert!(group.0.lock().unwrap().is_empty());
     assert_eq!(
-        group.run(ip, async { Ok(Value::Null) }).await,
+        group.run(ip, &followers, async { Ok(Value::Null) }).await,
         Ok(Value::Null)
     );
 }

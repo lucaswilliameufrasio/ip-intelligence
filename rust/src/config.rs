@@ -3,6 +3,8 @@ use std::{env, num::NonZeroU16};
 pub(crate) struct Config {
     pub token: String,
     pub key: String,
+    pub additional_keys: Vec<String>,
+    pub requests_per_minute: u32,
     pub plan: String,
     pub ttl: u64,
     pub capacity: u64,
@@ -35,6 +37,22 @@ impl Config {
         if !valid_service_key(&key) {
             return Err("SERVICE_API_KEY requires at least 32 visible ASCII characters");
         }
+        let additional_keys: Vec<String> =
+            serde_json::from_str(&env::var("ADDITIONAL_API_KEYS").unwrap_or_else(|_| "[]".into()))
+                .map_err(|_| "invalid ADDITIONAL_API_KEYS")?;
+        if additional_keys.len() > 100
+            || additional_keys.iter().enumerate().any(|(i, k)| {
+                !valid_service_key(k) || k == &key || additional_keys[..i].contains(k)
+            })
+        {
+            return Err("expected at most 100 distinct additional keys");
+        }
+        let requests_per_minute = env::var("REQUESTS_PER_MINUTE")
+            .unwrap_or_else(|_| "600".into())
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("invalid REQUESTS_PER_MINUTE")?;
         let plan = env::var("IPINFO_PLAN").unwrap_or_else(|_| "lite".into());
         if !matches!(plan.as_str(), "lite" | "core" | "plus" | "max") {
             return Err("invalid IPINFO_PLAN");
@@ -61,6 +79,8 @@ impl Config {
         Ok(Self {
             token,
             key,
+            additional_keys,
+            requests_per_minute,
             plan,
             ttl,
             capacity,

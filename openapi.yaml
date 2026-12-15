@@ -1,0 +1,371 @@
+openapi: 3.1.0
+info:
+  title: IP Intelligence API
+  version: 1.0.0
+  description: >-
+    API de consulta de IP público com cache em memória. Expõe somente os
+    endpoints de saúde, consulta de IP e métricas do Prometheus.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Endereço padrão local (LISTEN_ADDR pode alterar o bind).
+tags:
+  - name: Saúde
+    description: Verificação de disponibilidade do serviço.
+  - name: IPs
+    description: Consulta de dados de um endereço IPv4 ou IPv6 público.
+  - name: Observabilidade
+    description: Métricas de operação do serviço.
+paths:
+  /healthz:
+    get:
+      tags:
+        - Saúde
+      summary: Verificar disponibilidade
+      description: >-
+        Retorna `ok` sem consultar o provedor nem exigir autenticação.
+      operationId: healthz
+      security: []
+      responses:
+        "200":
+          description: Serviço disponível.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+              example: ok
+  /v1/ips/{ip}:
+    get:
+      tags:
+        - IPs
+      summary: Consultar IP público
+      description: >-
+        Consulta um endereço IPv4 ou IPv6 público. Endereços IPv6 mapeados de
+        IPv4 são normalizados para o formato IPv4. Faixas privadas, loopback,
+        link-local, multicast, não especificadas, broadcast, documentação,
+        CGNAT, benchmarking e outras faixas especiais são rejeitadas. A
+        autenticação é feita com a chave principal ou uma chave adicional no cabeçalho
+        `Authorization: Bearer <chave>` e é verificada antes da validação do
+        IP. Respostas bem-sucedidas podem vir do cache em memória; sucessos
+        simultâneos para o mesmo IP normalizado compartilham a consulta.
+        Todas as respostas sob `/v1` incluem `Cache-Control: no-store`.
+      operationId: lookupIp
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: ip
+          in: path
+          required: true
+          description: >-
+            Endereço IPv4 ou IPv6 público. IPv6 mapeado de IPv4 é interpretado
+            como IPv4.
+          schema:
+            type: string
+          examples:
+            ipv4:
+              summary: IPv4 público
+              value: 8.8.8.8
+            ipv6:
+              summary: IPv6 público
+              value: 2606:4700:4700::1111
+      responses:
+        "200":
+          description: Dados do IP normalizados pelo provedor.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LookupResponse"
+              example:
+                ip: 8.8.8.8
+                plan: lite
+                observed_at: "2026-01-01T12:00:00Z"
+                asn: AS15169
+                as_name: Google LLC
+                as_domain: google.com
+                as_type: hosting
+                country_code: US
+                region: California
+                city: Mountain View
+                carrier: Carrier
+                is_anonymous: false
+                is_hosting: true
+                is_mobile: false
+                is_anycast: false
+                is_vpn: true
+                is_proxy: false
+                is_tor: false
+                is_relay: false
+                is_res_proxy: false
+                privacy_service: Service
+                proxy_last_seen: "2026-01-01"
+                proxy_percent_days_seen: 42
+        "400":
+          description: >-
+            Endereço inválido ou fora dos intervalos públicos aceitos.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: public IPv4/IPv6 required
+        "401":
+          description: >-
+            Chave ausente, inválida ou cabeçalho de autorização malformado.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: unauthorized
+        "429":
+          description: >-
+            Limite de requisições por consumidor excedido.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: consumer rate limit exceeded
+        "502":
+          description: >-
+            Falha na consulta ao provedor ou dados do provedor indisponíveis
+            (resposta rejeitada, IP divergente, JSON inválido ou resposta
+            acima de 1 MiB).
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                dadosIndisponiveis:
+                  summary: Dados indisponíveis
+                  value:
+                    error: provider data unavailable
+                falhaConsulta:
+                  summary: Falha na consulta
+                  value:
+                    error: provider lookup failed
+        "503":
+          description: >-
+            Serviço indisponível por saturação de capacidade local, circuito
+            aberto ou rate limit do provedor.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                saturacao:
+                  summary: Capacidade local esgotada
+                  value:
+                    error: lookup capacity exhausted
+                circuitoAberto:
+                  summary: Circuito aberto
+                  value:
+                    error: provider temporarily unavailable
+                rateLimitProvedor:
+                  summary: Rate limit do provedor
+                  value:
+                    error: provider rate limited
+  /metrics:
+    get:
+      tags:
+        - Observabilidade
+      summary: Obter métricas Prometheus
+      description: >-
+        Retorna as métricas do serviço no formato de texto do Prometheus.
+        Exige a chave principal `SERVICE_API_KEY` no cabeçalho
+        `Authorization: Bearer <chave>`.
+      operationId: metrics
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Métricas no formato de exposição de texto do Prometheus.
+          content:
+            text/plain:
+              schema:
+                type: string
+                description: >-
+                  Métricas no formato de exposição de texto do Prometheus
+                  (text/plain).
+        "401":
+          description: >-
+            Chave ausente ou inválida no cabeçalho de autorização.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: unauthorized
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        Chave de pelo menos 32 caracteres ASCII visíveis, enviada como
+        `Authorization: Bearer <chave>`. Apenas a principal acessa `/metrics`.
+  headers:
+    NoStore:
+      description: Impede o armazenamento em cache de respostas sob `/v1`.
+      schema:
+        type: string
+        const: no-store
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Mensagem de erro do serviço.
+    LookupResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ip
+        - plan
+        - observed_at
+        - asn
+        - as_name
+        - as_domain
+        - as_type
+        - country_code
+        - region
+        - city
+        - carrier
+        - is_anonymous
+        - is_hosting
+        - is_mobile
+        - is_anycast
+        - is_vpn
+        - is_proxy
+        - is_tor
+        - is_relay
+        - is_res_proxy
+        - privacy_service
+        - proxy_last_seen
+        - proxy_percent_days_seen
+      properties:
+        ip:
+          type: string
+          description: >-
+            IP público normalizado. IPv6 mapeado de IPv4 é retornado como
+            IPv4.
+        plan:
+          type: string
+          enum:
+            - lite
+            - core
+            - plus
+            - max
+          description: Plano do provedor configurado para a consulta.
+        observed_at:
+          type: string
+          format: date-time
+          description: >-
+            Instante UTC em RFC 3339 em que os dados foram normalizados para
+            esta consulta.
+        asn:
+          type: string
+          description: ASN do IP; vazio quando ausente no provedor.
+        as_name:
+          type: string
+          description: Nome do AS; vazio quando ausente no provedor.
+        as_domain:
+          type: string
+          description: Domínio do AS; vazio quando ausente no provedor.
+        as_type:
+          type: string
+          description: Tipo do AS; vazio quando ausente no provedor.
+        country_code:
+          type: string
+          description: Código do país; vazio quando ausente no provedor.
+        region:
+          type: string
+          description: Região; vazio quando ausente no provedor.
+        city:
+          type: string
+          description: Cidade; vazio quando ausente no provedor.
+        carrier:
+          type: string
+          description: Nome da operadora móvel; vazio quando ausente.
+        is_anonymous:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de anonimato; null quando ausente no provedor.
+        is_hosting:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de hospedagem; null quando ausente no provedor.
+        is_mobile:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de rede móvel; null quando ausente no provedor.
+        is_anycast:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de anycast; null quando ausente no provedor.
+        is_vpn:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de VPN; null quando ausente no provedor.
+        is_proxy:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de proxy; null quando ausente no provedor.
+        is_tor:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de Tor; null quando ausente no provedor.
+        is_relay:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de relay; null quando ausente no provedor.
+        is_res_proxy:
+          type:
+            - boolean
+            - "null"
+          description: Indicador de proxy residencial; null quando ausente no provedor.
+        privacy_service:
+          type: string
+          description: Nome do serviço de privacidade; vazio quando ausente.
+        proxy_last_seen:
+          type: string
+          description: >-
+            Data do último avistamento do proxy; vazia quando ausente no
+            provedor.
+        proxy_percent_days_seen:
+          type:
+            - integer
+            - "null"
+          description: >-
+            Percentual de dias em que o proxy foi visto; null quando ausente
+            no provedor.

@@ -16,5 +16,6 @@ kind = "manual"
 [service.env]
 TAG = { kind = "plain", value = "latest" }
 IPINFO_PLAN = { kind = "plain", value = "lite" }
+REQUESTS_PER_MINUTE = { kind = "plain", value = "600" }
 IPINFO_TOKEN = { kind = "secure" }
 SERVICE_API_KEY = { kind = "secure" }

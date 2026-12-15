@@ -20,6 +20,52 @@ use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 const TEST_KEY: &str = "test-key-0123456789abcdef0123456789";
 
 #[tokio::test]
+async fn outage_stops_upstream_but_cached_lookups_still_work() {
+    let (mock, _service, _client, state) = start_harness().await;
+    let app = test_app(&mock.base);
+    let cached = parse_public("8.8.8.8").unwrap();
+    let limited = parse_public("1.1.1.1").unwrap();
+    app.lookup(cached).await.unwrap();
+    for _ in 0..5 {
+        assert_eq!(app.lookup(limited).await, Err(Failure::RateLimited));
+    }
+    assert_eq!(app.lookup(limited).await, Err(Failure::CircuitOpen));
+    app.lookup(cached).await.unwrap();
+    assert_eq!(state.hits("1.1.1.1").await, 5);
+    assert_eq!(state.hits("8.8.8.8").await, 1);
+    let metrics = app.metrics.render();
+    assert!(metrics.contains("ipintel_provider_attempts_total 6\n"));
+    assert!(metrics.contains("ipintel_circuit_rejections_total 1\n"));
+}
+
+#[tokio::test]
+async fn quotas_are_independent_and_metrics_are_restricted() {
+    let other = "second-key-0123456789abcdef0123456789";
+    let mut app = test_app("http://127.0.0.1:1");
+    app.consumers = Arc::new(limits::Consumers::new(
+        vec![TEST_KEY.into(), other.into()],
+        1,
+    ));
+    let server = TestServer::start(router(app)).await;
+    let client = reqwest::Client::new();
+    for (key, status) in [(TEST_KEY, 400), (TEST_KEY, 429), (other, 400)] {
+        let r = client
+            .get(server.url("/v1/ips/invalid"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status);
+    }
+    let scrape = |key| client.get(server.url("/metrics")).bearer_auth(key).send();
+    assert_eq!(scrape(other).await.unwrap().status(), 401);
+    let metrics = scrape(TEST_KEY).await.unwrap().text().await.unwrap();
+    assert!(metrics.contains("ipintel_rate_limited_total 1\n"));
+    assert!(!metrics.contains(TEST_KEY));
+    assert!(metrics.contains("ipintel_provider_attempts_total 0\n"));
+}
+
+#[tokio::test]
 async fn overlapping_lookups_share_http_even_when_first_caller_leaves() {
     use tokio::sync::Notify;
     let hits = MockState::default();
@@ -64,6 +110,7 @@ async fn overlapping_lookups_share_http_even_when_first_caller_leaves() {
     release.notify_one();
     assert_eq!(follower.await, Err(Failure::RateLimited));
     assert_eq!(another.await, Err(Failure::RateLimited));
+    assert!(app.metrics.render().contains("ipintel_coalesced_total 2\n"));
     assert_eq!(hits.hits("8.8.8.8").await, 1);
     assert!(app.lookup(ip).await.is_ok());
     assert!(app.lookup(ip).await.is_ok());
@@ -269,6 +316,8 @@ fn test_app(base: &str) -> App {
         Config {
             token: "test-token".into(),
             key: TEST_KEY.into(),
+            additional_keys: vec![],
+            requests_per_minute: u32::MAX,
             plan: "lite".into(),
             ttl: 60,
             capacity: 100,
@@ -402,7 +451,7 @@ async fn http_upstream_failures_are_not_cached_or_interpreted_as_clean() {
         }
         assert_eq!(
             state.hits(ip).await,
-            calls,
+            if ip == "9.9.9.9" { calls * 2 } else { calls },
             "unexpected upstream hit count for {ip}"
         );
     }
