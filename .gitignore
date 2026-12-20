@@ -4,6 +4,8 @@
 /report*/
 /go/report*/
 summary.json
+openasn-*.bin
+SHA256SUMS
 /go/ip-intel
 /go/ip-intelligence
 /rust/target/

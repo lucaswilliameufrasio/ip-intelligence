@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,6 +17,7 @@ import (
 
 	"ip-intelligence/internal/input"
 	"ip-intelligence/internal/ipinfo"
+	"ip-intelligence/internal/openasn"
 	"ip-intelligence/internal/report"
 )
 
@@ -30,8 +32,23 @@ func Run(args []string, base string) error {
 	limit := fs.Int("max-ips", 10000, "maximum unique lookups, explicit cost guard")
 	pause := fs.Duration("pause", 250*time.Millisecond, "delay between batches")
 	dryRun := fs.Bool("dry-run", false, "count lookups locally without a token or network")
+	oasnDir := fs.String("openasn", "", "optional OpenASN release directory for offline classification")
+	prior := fs.String("from-report", "", "compare a previous ips.csv with OpenASN offline (requires -openasn)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *prior != "" {
+		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun {
+			return errors.New("-from-report excludes -input, -control and -dry-run")
+		}
+		var db *openasn.DB
+		if *oasnDir != "" {
+			var e error
+			if db, e = openasn.Open(*oasnDir); e != nil {
+				return e
+			}
+		}
+		return fromReport(*prior, *dir, db)
 	}
 	if fs.NArg() != 0 || *in == "" || *batch < 1 || *batch > 1000 || *limit < 1 || *pause < 0 {
 		return errors.New("invalid flags; see -help")
@@ -68,8 +85,29 @@ func Run(args []string, base string) error {
 	if len(ips) == 0 || len(ips) > *limit {
 		return fmt.Errorf("unique IPs %d outside 1..%d", len(ips), *limit)
 	}
+	var oasn *openasn.DB
+	if *oasnDir != "" {
+		if oasn, e = openasn.Open(*oasnDir); e != nil {
+			return e
+		}
+	}
 	if *dryRun {
 		fmt.Printf("%d unique IPs, %d batches before retries, %d invalid input rows, %d invalid control rows\n", len(ips), 1+(len(ips)-1)/(*batch), badA, badB)
+		if oasn != nil {
+			verdicts := map[string]*report.Counts{}
+			for _, ip := range ips {
+				report.Add(verdicts, oasn.Lookup(netip.MustParseAddr(ip)).Verdict, a[ip], b[ip])
+			}
+			keys := make([]string, 0, len(verdicts))
+			for k := range verdicts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			fmt.Printf("OpenASN build %s (verdict: attack IPs, control IPs)\n", oasn.Built.Format(time.RFC3339))
+			for _, k := range keys {
+				fmt.Printf("  %s: %d, %d\n", k, verdicts[k].AttackIPs, verdicts[k].ControlIPs)
+			}
+		}
 		return nil
 	}
 	token := strings.TrimSpace(os.Getenv("IPINFO_TOKEN"))
@@ -101,6 +139,12 @@ func Run(args []string, base string) error {
 	for _, g := range []string{"asn", "as_name", "country", "prefix", "hosting", "mobile", "anonymous", "vpn", "proxy", "tor", "relay", "residential_proxy", "status"} {
 		groups[g] = map[string]*report.Counts{}
 	}
+	header := strings.Split("ip,attack_events,control_events,status,observed_at,plan,asn,as_name,as_domain,as_type,country_code,region,city,carrier,prefix_bucket,is_hosting,is_mobile,is_anonymous,is_vpn,is_proxy,is_tor,is_relay,is_res_proxy,privacy_service,proxy_last_seen,proxy_percent_days_seen", ",")
+	var cmp *comparer
+	if oasn != nil {
+		header = append(header, oasnColumns...)
+		cmp = newComparer(oasn, groups)
+	}
 	rows := [][]string{}
 	for _, ip := range ips {
 		r, ok := records[ip]
@@ -112,32 +156,22 @@ func Run(args []string, base string) error {
 		for g, v := range values {
 			report.Add(groups[g], v, a[ip], b[ip])
 		}
-		rows = append(rows, []string{ip, strconv.Itoa(a[ip]), strconv.Itoa(b[ip]), status, r.ObservedAt, *plan, r.ASN, r.ASName, r.ASDomain, r.ASType, r.Country, r.Region, r.City, r.Carrier, ipinfo.Prefix(ip), report.Val(r.Hosting), report.Val(r.Mobile), report.Val(r.Anonymous), report.Val(r.VPN), report.Val(r.Proxy), report.Val(r.Tor), report.Val(r.Relay), report.Val(r.Residential), r.ProxyName, r.LastSeen, report.IntVal(r.Days)})
+		row := []string{ip, strconv.Itoa(a[ip]), strconv.Itoa(b[ip]), status, r.ObservedAt, *plan, r.ASN, r.ASName, r.ASDomain, r.ASType, r.Country, r.Region, r.City, r.Carrier, ipinfo.Prefix(ip), report.Val(r.Hosting), report.Val(r.Mobile), report.Val(r.Anonymous), report.Val(r.VPN), report.Val(r.Proxy), report.Val(r.Tor), report.Val(r.Relay), report.Val(r.Residential), r.ProxyName, r.LastSeen, report.IntVal(r.Days)}
+		if cmp != nil {
+			row = append(row, cmp.add(ip, a[ip], b[ip], r.ASN, map[string]string{"hosting": report.Val(r.Hosting), "vpn": report.Val(r.VPN), "mobile": report.Val(r.Mobile)})...)
+		}
+		rows = append(rows, row)
 	}
-	if e = report.WriteCSV(filepath.Join(*dir, "ips.csv"), strings.Split("ip,attack_events,control_events,status,observed_at,plan,asn,as_name,as_domain,as_type,country_code,region,city,carrier,prefix_bucket,is_hosting,is_mobile,is_anonymous,is_vpn,is_proxy,is_tor,is_relay,is_res_proxy,privacy_service,proxy_last_seen,proxy_percent_days_seen", ","), rows); e != nil {
+	if e = report.WriteCSV(filepath.Join(*dir, "ips.csv"), header, rows); e != nil {
 		return e
 	}
-	rows = nil
-	for g, m := range groups {
-		for k, v := range m {
-			rows = append(rows, []string{g, k, strconv.Itoa(v.AttackIPs), strconv.Itoa(v.ControlIPs), strconv.Itoa(v.AttackEvents), strconv.Itoa(v.ControlEvents)})
-		}
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i][0] != rows[j][0] {
-			return rows[i][0] < rows[j][0]
-		}
-		x, _ := strconv.Atoi(rows[i][2])
-		y, _ := strconv.Atoi(rows[j][2])
-		if x != y {
-			return x > y
-		}
-		return rows[i][1] < rows[j][1]
-	})
-	if e = report.WriteCSV(filepath.Join(*dir, "groups.csv"), strings.Split("dimension,value,attack_unique_ips,control_unique_ips,attack_events,control_events", ","), rows); e != nil {
+	if e = writeGroups(filepath.Join(*dir, "groups.csv"), groups); e != nil {
 		return e
 	}
 	summary := map[string]any{"plan": *plan, "unique_ips": len(ips), "enriched_ips": len(records), "unavailable_ips": len(ips) - len(records), "invalid_attack_rows": badA, "invalid_control_rows": badB, "attack_unique_ips": len(a), "control_unique_ips": len(b), "groups": groups}
+	if cmp != nil {
+		cmp.summary(summary)
+	}
 	p := filepath.Join(*dir, "summary.json")
 	if e = report.WriteReport(p, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
@@ -154,4 +188,26 @@ func Run(args []string, base string) error {
 		return errors.New("partial lookup; inspect unavailable rows")
 	}
 	return nil
+}
+
+// writeGroups writes groups.csv ordered by dimension, then attack IPs.
+func writeGroups(path string, groups map[string]map[string]*report.Counts) error {
+	rows := [][]string{}
+	for g, m := range groups {
+		for k, v := range m {
+			rows = append(rows, []string{g, k, strconv.Itoa(v.AttackIPs), strconv.Itoa(v.ControlIPs), strconv.Itoa(v.AttackEvents), strconv.Itoa(v.ControlEvents)})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i][0] != rows[j][0] {
+			return rows[i][0] < rows[j][0]
+		}
+		x, _ := strconv.Atoi(rows[i][2])
+		y, _ := strconv.Atoi(rows[j][2])
+		if x != y {
+			return x > y
+		}
+		return rows[i][1] < rows[j][1]
+	})
+	return report.WriteCSV(path, strings.Split("dimension,value,attack_unique_ips,control_unique_ips,attack_events,control_events", ","), rows)
 }

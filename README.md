@@ -11,7 +11,7 @@ Ferramentas independentes para enriquecer endereços IPv4 e IPv6 com dados do [I
 
 Na raiz, revise o [`mise.toml`](mise.toml), execute `mise trust` e `mise install`. Com o mise ativado no shell, `go version` deve mostrar **1.27.5** e `rustc --version`, **1.100.1**. Sem ativação, use `mise exec --` antes de cada comando.
 
-- `go/cmd/ip-intel` inicia a CLI. `go/internal` separa a execução (`app`), leitura (`input`), cliente HTTP (`ipinfo`) e saída (`report`).
+- `go/cmd/ip-intel` inicia a CLI. `go/internal` separa a execução (`app`), leitura (`input`), cliente HTTP (`ipinfo`), classificação offline (`openasn`) e saída (`report`).
 - `rust/src/main.rs` inicia a API. `lib.rs` monta o serviço; `config`, `router`, `handlers`, `ip`, `provider` e `singleflight` separam configuração, rotas, validação e consultas.
 
 ## Experimente sem token
@@ -54,6 +54,32 @@ A CLI deduplica a união das amostras antes de consultar. `-max-ips` limita os I
 | `summary.json` | Agregações, cobertura e contagem de linhas inválidas |
 
 Use um diretório por execução: arquivos de mesmo nome são substituídos. Em falha definitiva do provedor, a CLI interrompe os lotes, grava resultados parciais e termina com código 1. IPs sem resposta válida aparecem como `unavailable`. Verifique o código de saída antes de processar os arquivos.
+
+#### Classificação offline com OpenASN (opcional)
+
+`-openasn DIR` classifica cada IP localmente com o [OpenASN](https://github.com/openasn/openasn) (dados CC0, perfil `core-v1`): `residential_isp`, `mobile`, `business`, `hosting`, `vpn`, `enterprise_gateway`, `education`, `government`, `private`, `cgnat` ou `unknown`. Nenhum IP sai da máquina e não há consumo de cota. Baixe uma versão semanal fixa, que não é reescrita:
+
+```sh
+mkdir -p ~/openasn && cd ~/openasn
+for f in openasn-ipv4.bin openasn-ipv6.bin SHA256SUMS; do
+  curl -fsSLO "https://github.com/openasn/openasn/releases/download/v2026.12.20/$f"
+done
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+Com `SHA256SUMS` no diretório, a CLI confere os dois artefatos e recusa o carregamento se não baterem. Com `-dry-run`, imprime a distribuição de vereditos das duas amostras sem token nem rede. Na execução normal, acrescenta ao fim de `ips.csv` as colunas `openasn_verdict`, `openasn_sources` (regras separadas por `|`), `openasn_asn` e `openasn_asn_match` (ASN do OpenASN igual ao do IPinfo), e a `groups.csv` as dimensões `openasn_verdict`, `openasn_asn_match` e `openasn_verdict_by_ipinfo_{hosting,vpn,mobile}`. `summary.json` registra `openasn_build`, as contagens de `openasn_asn_match` e `openasn_agreement`: para `hosting`, `vpn` e `mobile`, quantos IPs únicos cada fonte marcou (`both`, `ipinfo_only`, `openasn_only`, `neither`) e quantos não têm o campo no IPinfo (`ipinfo_unknown`, comum no plano Lite).
+
+Para comparar um relatório já gerado sem consultar o IPinfo, use `-from-report` com um `ips.csv` da CLI e um `-out` diferente do diretório dele:
+
+```sh
+./ip-intel -from-report report-max/ips.csv -openasn ~/openasn -out compare-max
+```
+
+O modo grava `ips.csv` (colunas originais mais as do OpenASN), `groups.csv` só com as dimensões do OpenASN e `summary.json` com a mesma comparação. Não exige token nem acessa a rede. IPs com `status` diferente de `ok` entram como `ipinfo_unknown`. A classificação do OpenASN reflete a base baixada, não a data do relatório: para relatórios antigos, prefira a versão semanal mais próxima de `observed_at`.
+
+O OpenASN não detecta proxy residencial nem Tor ou iCloud Private Relay (fontes Tier B, fora desta integração). `residential_isp` é ausência de evidência de infraestrutura, não prova de usuário legítimo. `unknown` cobre backbone tier-1 e ASNs mistos de propósito. Não bloqueie `mobile` ou `cgnat` só pelo veredito. `asn_bad_asn` indica apenas presença numa lista de hospedagem, não abuso.
+
+Para conferir o leitor contra o painel oficial, rode em `go/` com o [`spotchecks.yml`](https://github.com/openasn/openasn/blob/main/spotchecks.yml) sem alterações: `OPENASN_DIR=~/openasn OPENASN_SPOTCHECKS=caminho/spotchecks.yml go test -count=1 -run Spotchecks -v ./internal/openasn/`.
 
 ### API Rust
 

@@ -1,10 +1,12 @@
 package app
 
 import (
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,5 +67,171 @@ func TestReportPartialLookup(t *testing.T) {
 	var summary map[string]any
 	if err := json.Unmarshal([]byte(read("summary.json")), &summary); err != nil || summary["invalid_attack_rows"] != 1.0 || summary["unavailable_ips"] != 1.0 {
 		t.Fatal(summary, err)
+	}
+}
+
+// oasnArtifact builds a minimal OASN v1 file: one base record per entry, no overlays.
+func oasnArtifact(fam byte, base [][3]any) []byte {
+	out := make([]byte, 32)
+	copy(out, "OASN")
+	out[4], out[5] = 1, fam
+	binary.BigEndian.PutUint32(out[16:], uint32(len(base)))
+	for _, r := range base {
+		for _, s := range r[:2] {
+			a := netip.MustParseAddr(s.(string))
+			if fam == 4 {
+				b := a.As4()
+				out = append(out, b[:]...)
+			} else {
+				b := a.As16()
+				out = append(out, b[:]...)
+			}
+		}
+		out = binary.BigEndian.AppendUint32(out, r[2].(uint32))
+		out = binary.BigEndian.AppendUint16(out, 2|5<<4) // hosting, content_network
+	}
+	return out
+}
+
+func TestOpenASNEnrichment(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "openasn")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{
+		"openasn-ipv4.bin": oasnArtifact(4, [][3]any{{"8.8.8.0", "8.8.8.255", uint32(15169)}, {"9.9.9.0", "9.9.9.255", uint32(19281)}}),
+		"openasn-ipv6.bin": oasnArtifact(6, nil),
+	} {
+		if err := os.WriteFile(filepath.Join(data, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := filepath.Join(dir, "input.txt")
+	if err := os.WriteFile(input, []byte("8.8.8.8\n8.8.8.8\n1.1.1.1\n9.9.9.9\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"1.1.1.1":{"ip":"1.1.1.1","as":{"asn":"AS13335"}},"8.8.8.8":{"ip":"8.8.8.8","as":{"asn":"AS15169"}},"9.9.9.9":{"ip":"9.9.9.9","as":{"asn":"AS42"}}}`))
+	}))
+	defer s.Close()
+	out := filepath.Join(dir, "report")
+	t.Setenv("IPINFO_TOKEN", "")
+	if err := Run([]string{"-input", input, "-openasn", filepath.Join(dir, "missing"), "-dry-run"}, s.URL); err == nil {
+		t.Fatal("missing OpenASN directory accepted")
+	}
+	if err := Run([]string{"-input", input, "-openasn", data, "-dry-run"}, s.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IPINFO_TOKEN", "test")
+	if err := Run([]string{"-input", input, "-openasn", data, "-out", out}, s.URL); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(out, "ips.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+	if err != nil || len(rows) != 4 {
+		t.Fatal(rows, err)
+	}
+	got := map[string]string{}
+	for _, r := range rows[1:] {
+		got[r[0]] = strings.Join(r[len(r)-4:], ",")
+	}
+	if strings.Join(rows[0][len(rows[0])-4:], ",") != "openasn_verdict,openasn_sources,openasn_asn,openasn_asn_match" ||
+		got["8.8.8.8"] != "hosting,asn_category,AS15169,true" ||
+		got["9.9.9.9"] != "hosting,asn_category,AS19281,false" ||
+		got["1.1.1.1"] != "unknown,unrouted,,unknown" {
+		t.Fatal(rows[0], got)
+	}
+	groups, err := os.ReadFile(filepath.Join(out, "groups.csv"))
+	if err != nil || !strings.Contains(string(groups), "openasn_verdict,hosting,2,0,3,0\n") || !strings.Contains(string(groups), "openasn_verdict_by_ipinfo_hosting,unknown/unknown,1,0,1,0\n") {
+		t.Fatal(string(groups), err)
+	}
+}
+
+func TestFromReport(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "openasn")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{
+		"openasn-ipv4.bin": oasnArtifact(4, [][3]any{{"8.8.8.0", "8.8.8.255", uint32(15169)}, {"9.9.9.0", "9.9.9.255", uint32(19281)}}),
+		"openasn-ipv6.bin": oasnArtifact(6, nil),
+	} {
+		if err := os.WriteFile(filepath.Join(data, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := filepath.Join(dir, "input.txt")
+	control := filepath.Join(dir, "control.txt")
+	os.WriteFile(input, []byte("8.8.8.8\n8.8.8.8\n1.1.1.1\n9.9.9.9\n"), 0600)
+	os.WriteFile(control, []byte("1.1.1.1\n"), 0600)
+	var requests atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Write([]byte(`{"1.1.1.1":{"ip":"1.1.1.1","as":{"asn":"AS13335"},"is_hosting":false},"8.8.8.8":{"ip":"8.8.8.8","as":{"asn":"AS15169"},"is_hosting":true,"anonymous":{"is_vpn":false}},"9.9.9.9":{"ip":"9.9.9.9","error":"failed"}}`))
+	}))
+	defer s.Close()
+	prior := filepath.Join(dir, "prior")
+	t.Setenv("IPINFO_TOKEN", "test")
+	// The previous run is partial on purpose: 9.9.9.9 is unavailable.
+	if err := Run([]string{"-input", input, "-control", control, "-plan", "max", "-out", prior}, s.URL); err == nil {
+		t.Fatal("expected partial lookup")
+	}
+	t.Setenv("IPINFO_TOKEN", "")
+	sent := requests.Load()
+	priorCSV := filepath.Join(prior, "ips.csv")
+	out := filepath.Join(dir, "compare")
+	for name, args := range map[string][]string{
+		"no openasn": {"-from-report", priorCSV, "-out", out},
+		"same dir":   {"-from-report", priorCSV, "-openasn", data, "-out", prior},
+		"with input": {"-from-report", priorCSV, "-openasn", data, "-input", input},
+		"not report": {"-from-report", input, "-openasn", data, "-out", out},
+	} {
+		if err := Run(args, s.URL); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := Run([]string{"-from-report", priorCSV, "-openasn", data, "-out", out}, s.URL); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != sent {
+		t.Fatal("offline comparison contacted the provider")
+	}
+	if err := Run([]string{"-from-report", filepath.Join(out, "ips.csv"), "-openasn", data, "-out", filepath.Join(dir, "again")}, s.URL); err == nil {
+		t.Fatal("re-enriched report accepted")
+	}
+	raw, _ := os.ReadFile(filepath.Join(out, "ips.csv"))
+	rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+	if err != nil || len(rows) != 4 || len(rows[0]) != 30 {
+		t.Fatal(rows, err)
+	}
+	got := map[string]string{}
+	for _, r := range rows[1:] {
+		got[r[0]] = r[1] + "," + r[2] + "," + strings.Join(r[26:], ",")
+	}
+	if got["8.8.8.8"] != "2,0,hosting,asn_category,AS15169,true" || got["9.9.9.9"] != "1,0,hosting,asn_category,AS19281,unknown" || got["1.1.1.1"] != "1,1,unknown,unrouted,,unknown" {
+		t.Fatal(got)
+	}
+	var summary struct {
+		Plans     map[string]int       `json:"plans"`
+		ASN       map[string]int       `json:"openasn_asn_match"`
+		Agreement map[string]Agreement `json:"openasn_agreement"`
+	}
+	raw, _ = os.ReadFile(filepath.Join(out, "summary.json"))
+	if err := json.Unmarshal(raw, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary.Plans["max"] != 3 || summary.ASN["true"] != 1 || summary.ASN["unknown"] != 2 ||
+		summary.Agreement["hosting"] != (Agreement{Both: 1, Neither: 1, Unknown: 1}) ||
+		summary.Agreement["vpn"] != (Agreement{Neither: 1, Unknown: 2}) {
+		t.Fatalf("%+v", summary)
+	}
+	groups, _ := os.ReadFile(filepath.Join(out, "groups.csv"))
+	if !strings.Contains(string(groups), "openasn_verdict,unknown,1,1,1,1\n") || !strings.Contains(string(groups), "openasn_verdict_by_ipinfo_hosting,hosting/true,1,0,2,0\n") {
+		t.Fatal(string(groups))
 	}
 }
