@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,34 @@ import (
 	"ip-intelligence/internal/openasn"
 	"ip-intelligence/internal/report"
 )
+
+// skippable lists the verdicts OpenASN can return for addresses that reach
+// the CLI; private, CGNAT and special ranges are already dropped on input.
+var skippable = map[string]bool{"residential_isp": true, "mobile": true, "business": true, "hosting": true, "vpn": true, "enterprise_gateway": true, "education": true, "government": true, "unknown": true}
+
+func parseSkip(list string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if strings.TrimSpace(list) == "" {
+		return out, nil
+	}
+	for _, v := range strings.Split(list, ",") {
+		v = strings.TrimSpace(v)
+		if !skippable[v] {
+			return nil, fmt.Errorf("unknown OpenASN verdict %q in -skip-verdicts", v)
+		}
+		out[v] = true
+	}
+	return out, nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
 
 var oasnColumns = []string{"openasn_verdict", "openasn_sources", "openasn_asn", "openasn_asn_match"}
 

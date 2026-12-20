@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -232,6 +233,86 @@ func TestFromReport(t *testing.T) {
 	}
 	groups, _ := os.ReadFile(filepath.Join(out, "groups.csv"))
 	if !strings.Contains(string(groups), "openasn_verdict,unknown,1,1,1,1\n") || !strings.Contains(string(groups), "openasn_verdict_by_ipinfo_hosting,hosting/true,1,0,2,0\n") {
+		t.Fatal(string(groups))
+	}
+}
+
+func TestSkipVerdicts(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "openasn")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// oasnArtifact marks every base record as hosting.
+	for name, b := range map[string][]byte{
+		"openasn-ipv4.bin": oasnArtifact(4, [][3]any{{"8.8.8.0", "8.8.8.255", uint32(15169)}, {"9.9.9.0", "9.9.9.255", uint32(19281)}}),
+		"openasn-ipv6.bin": oasnArtifact(6, nil),
+	} {
+		if err := os.WriteFile(filepath.Join(data, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := filepath.Join(dir, "input.txt")
+	os.WriteFile(input, []byte("8.8.8.8\n9.9.9.9\n1.1.1.1\n"), 0600)
+	hostingOnly := filepath.Join(dir, "hosting.txt")
+	os.WriteFile(hostingOnly, []byte("8.8.8.8\n"), 0600)
+	var requests atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var ips []string
+		if err := json.NewDecoder(r.Body).Decode(&ips); err != nil || strings.Join(ips, ",") != "1.1.1.1" {
+			t.Errorf("skipped IPs sent to provider: %v %v", ips, err)
+		}
+		w.Write([]byte(`{"1.1.1.1":{"ip":"1.1.1.1","as":{"asn":"AS13335"}}}`))
+	}))
+	defer s.Close()
+	t.Setenv("IPINFO_TOKEN", "")
+	for name, args := range map[string][]string{
+		"no openasn":      {"-input", input, "-skip-verdicts", "hosting", "-dry-run"},
+		"unknown verdict": {"-input", input, "-openasn", data, "-skip-verdicts", "hosting,tor_exit", "-dry-run"},
+		"cgnat":           {"-input", input, "-openasn", data, "-skip-verdicts", "cgnat", "-dry-run"},
+		"from-report":     {"-from-report", input, "-openasn", data, "-skip-verdicts", "hosting"},
+		"limit on query":  {"-input", input, "-openasn", data, "-skip-verdicts", "unknown", "-max-ips", "1", "-dry-run"},
+	} {
+		if err := Run(args, s.URL); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// The cost guard counts only IPs sent to IPinfo.
+	if err := Run([]string{"-input", input, "-openasn", data, "-skip-verdicts", " hosting ", "-max-ips", "1", "-dry-run"}, s.URL); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing to look up: no token needed and no request made.
+	if err := Run([]string{"-input", hostingOnly, "-openasn", data, "-skip-verdicts", "hosting", "-out", filepath.Join(dir, "none")}, s.URL); err != nil || requests.Load() != 0 {
+		t.Fatal(err, requests.Load())
+	}
+	t.Setenv("IPINFO_TOKEN", "test")
+	out := filepath.Join(dir, "report")
+	if err := Run([]string{"-input", input, "-openasn", data, "-skip-verdicts", "hosting", "-max-ips", "1", "-out", out}, s.URL); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatal("requests", requests.Load())
+	}
+	raw, _ := os.ReadFile(filepath.Join(out, "ips.csv"))
+	rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+	if err != nil || len(rows) != 4 {
+		t.Fatal(rows, err)
+	}
+	got := map[string]string{}
+	for _, r := range rows[1:] {
+		got[r[0]] = r[3] + "," + r[6] + "," + r[26]
+	}
+	if got["8.8.8.8"] != "skipped_openasn,,hosting" || got["9.9.9.9"] != "skipped_openasn,,hosting" || got["1.1.1.1"] != "ok,AS13335,unknown" {
+		t.Fatal(got)
+	}
+	var summary map[string]any
+	raw, _ = os.ReadFile(filepath.Join(out, "summary.json"))
+	if err := json.Unmarshal(raw, &summary); err != nil || summary["skipped_ips"] != 2.0 || summary["unavailable_ips"] != 0.0 || summary["enriched_ips"] != 1.0 || fmt.Sprint(summary["skip_verdicts"]) != "[hosting]" {
+		t.Fatal(summary, err)
+	}
+	groups, _ := os.ReadFile(filepath.Join(out, "groups.csv"))
+	if !strings.Contains(string(groups), "status,skipped_openasn,2,0,2,0\n") {
 		t.Fatal(string(groups))
 	}
 }

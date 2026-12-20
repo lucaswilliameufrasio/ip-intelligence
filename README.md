@@ -69,6 +69,16 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 Com `SHA256SUMS` no diretório, a CLI confere os dois artefatos e recusa o carregamento se não baterem. Com `-dry-run`, imprime a distribuição de vereditos das duas amostras sem token nem rede. Na execução normal, acrescenta ao fim de `ips.csv` as colunas `openasn_verdict`, `openasn_sources` (regras separadas por `|`), `openasn_asn` e `openasn_asn_match` (ASN do OpenASN igual ao do IPinfo), e a `groups.csv` as dimensões `openasn_verdict`, `openasn_asn_match` e `openasn_verdict_by_ipinfo_{hosting,vpn,mobile}`. `summary.json` registra `openasn_build`, as contagens de `openasn_asn_match` e `openasn_agreement`: para `hosting`, `vpn` e `mobile`, quantos IPs únicos cada fonte marcou (`both`, `ipinfo_only`, `openasn_only`, `neither`) e quantos não têm o campo no IPinfo (`ipinfo_unknown`, comum no plano Lite).
 
+Para economizar cota, `-skip-verdicts` deixa de enviar ao IPinfo os IPs com os vereditos listados (exige `-openasn`):
+
+```sh
+./ip-intel -input eventos.csv -control controle.txt -plan max -openasn ~/openasn -skip-verdicts hosting,vpn -out report-max
+```
+
+Os IPs pulados continuam no relatório com `status` `skipped_openasn`, campos do IPinfo vazios ou `unknown` e as colunas do OpenASN. `summary.json` registra `skipped_ips` e `skip_verdicts`. `-max-ips` passa a contar só os IPs consultados, e `-dry-run` mostra quantos seriam consultados e quantos pulados antes de gastar cota. Se nenhum IP sobrar para consulta, a execução não exige token.
+
+Numa avaliação com listas públicas de origem conhecida (base `v2026.12.20`), `hosting,vpn` pulou 91% dos IPs de AWS EC2, 86% dos servidores do Mullvad e 58% das saídas Tor, e 4,4% das sondas RIPE Atlas domésticas, que ficam sem os dados do IPinfo. Não pule `residential_isp` nem `business`: é ali que estão Tor em conexão doméstica, proxy residencial e VPN em hospedagens pequenas, que só o IPinfo indica.
+
 Para comparar um relatório já gerado sem consultar o IPinfo, use `-from-report` com um `ips.csv` da CLI e um `-out` diferente do diretório dele:
 
 ```sh

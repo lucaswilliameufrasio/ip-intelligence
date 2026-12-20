@@ -34,12 +34,13 @@ func Run(args []string, base string) error {
 	dryRun := fs.Bool("dry-run", false, "count lookups locally without a token or network")
 	oasnDir := fs.String("openasn", "", "optional OpenASN release directory for offline classification")
 	prior := fs.String("from-report", "", "compare a previous ips.csv with OpenASN offline (requires -openasn)")
+	skipList := fs.String("skip-verdicts", "", "comma-separated OpenASN verdicts not sent to IPinfo, e.g. hosting,vpn (requires -openasn)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *prior != "" {
-		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun {
-			return errors.New("-from-report excludes -input, -control and -dry-run")
+		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun || *skipList != "" {
+			return errors.New("-from-report excludes -input, -control, -dry-run and -skip-verdicts")
 		}
 		var db *openasn.DB
 		if *oasnDir != "" {
@@ -57,6 +58,13 @@ func Run(args []string, base string) error {
 	case "lite", "core", "plus", "max":
 	default:
 		return errors.New("invalid plan")
+	}
+	skip, e := parseSkip(*skipList)
+	if e != nil {
+		return e
+	}
+	if len(skip) > 0 && *oasnDir == "" {
+		return errors.New("-skip-verdicts requires -openasn")
 	}
 	a, badA, e := input.Load(*in)
 	if e != nil {
@@ -82,8 +90,8 @@ func Run(args []string, base string) error {
 		ips = append(ips, k)
 	}
 	sort.Strings(ips)
-	if len(ips) == 0 || len(ips) > *limit {
-		return fmt.Errorf("unique IPs %d outside 1..%d", len(ips), *limit)
+	if len(ips) == 0 {
+		return errors.New("no valid IPs")
 	}
 	var oasn *openasn.DB
 	if *oasnDir != "" {
@@ -91,8 +99,27 @@ func Run(args []string, base string) error {
 			return e
 		}
 	}
+	// query holds the IPs sent to IPinfo; skipped keeps the rest.
+	query, skipped := ips, map[string]bool{}
+	if len(skip) > 0 {
+		query = nil
+		for _, ip := range ips {
+			if skip[oasn.Lookup(netip.MustParseAddr(ip)).Verdict] {
+				skipped[ip] = true
+			} else {
+				query = append(query, ip)
+			}
+		}
+	}
+	if len(query) > *limit {
+		return fmt.Errorf("%d IPs to look up exceed -max-ips %d", len(query), *limit)
+	}
 	if *dryRun {
-		fmt.Printf("%d unique IPs, %d batches before retries, %d invalid input rows, %d invalid control rows\n", len(ips), 1+(len(ips)-1)/(*batch), badA, badB)
+		batches := 0
+		if len(query) > 0 {
+			batches = 1 + (len(query)-1)/(*batch)
+		}
+		fmt.Printf("%d unique IPs, %d to look up, %d skipped by OpenASN, %d batches before retries, %d invalid input rows, %d invalid control rows\n", len(ips), len(query), len(skipped), batches, badA, badB)
 		if oasn != nil {
 			verdicts := map[string]*report.Counts{}
 			for _, ip := range ips {
@@ -111,7 +138,7 @@ func Run(args []string, base string) error {
 		return nil
 	}
 	token := strings.TrimSpace(os.Getenv("IPINFO_TOKEN"))
-	if token == "" {
+	if token == "" && len(query) > 0 {
 		return errors.New("set IPINFO_TOKEN")
 	}
 	if e = os.MkdirAll(*dir, 0700); e != nil {
@@ -120,9 +147,9 @@ func Run(args []string, base string) error {
 	c := ipinfo.NewClient(base, token, *plan, nil)
 	records := map[string]ipinfo.Record{}
 	var failed error
-	for i := 0; i < len(ips); i += *batch {
-		end := min(i+*batch, len(ips))
-		r, e := c.Batch(context.Background(), ips[i:end])
+	for i := 0; i < len(query); i += *batch {
+		end := min(i+*batch, len(query))
+		r, e := c.Batch(context.Background(), query[i:end])
 		if e != nil {
 			failed = e
 			break
@@ -130,8 +157,8 @@ func Run(args []string, base string) error {
 		for k, v := range r {
 			records[k] = v
 		}
-		fmt.Fprintf(os.Stderr, "Processed %d/%d IPs\n", end, len(ips))
-		if end < len(ips) {
+		fmt.Fprintf(os.Stderr, "Processed %d/%d IPs\n", end, len(query))
+		if end < len(query) {
 			time.Sleep(*pause)
 		}
 	}
@@ -149,7 +176,10 @@ func Run(args []string, base string) error {
 	for _, ip := range ips {
 		r, ok := records[ip]
 		status := "ok"
-		if !ok {
+		switch {
+		case skipped[ip]:
+			status = "skipped_openasn"
+		case !ok:
 			status = "unavailable"
 		}
 		values := map[string]string{"asn": r.ASN, "as_name": r.ASName, "country": r.Country, "prefix": ipinfo.Prefix(ip), "hosting": report.Val(r.Hosting), "mobile": report.Val(r.Mobile), "anonymous": report.Val(r.Anonymous), "vpn": report.Val(r.VPN), "proxy": report.Val(r.Proxy), "tor": report.Val(r.Tor), "relay": report.Val(r.Relay), "residential_proxy": report.Val(r.Residential), "status": status}
@@ -168,9 +198,12 @@ func Run(args []string, base string) error {
 	if e = writeGroups(filepath.Join(*dir, "groups.csv"), groups); e != nil {
 		return e
 	}
-	summary := map[string]any{"plan": *plan, "unique_ips": len(ips), "enriched_ips": len(records), "unavailable_ips": len(ips) - len(records), "invalid_attack_rows": badA, "invalid_control_rows": badB, "attack_unique_ips": len(a), "control_unique_ips": len(b), "groups": groups}
+	summary := map[string]any{"plan": *plan, "unique_ips": len(ips), "enriched_ips": len(records), "unavailable_ips": len(query) - len(records), "skipped_ips": len(skipped), "invalid_attack_rows": badA, "invalid_control_rows": badB, "attack_unique_ips": len(a), "control_unique_ips": len(b), "groups": groups}
 	if cmp != nil {
 		cmp.summary(summary)
+	}
+	if len(skip) > 0 {
+		summary["skip_verdicts"] = sortedKeys(skip)
 	}
 	p := filepath.Join(*dir, "summary.json")
 	if e = report.WriteReport(p, func(w io.Writer) error {
@@ -180,11 +213,11 @@ func Run(args []string, base string) error {
 	}); e != nil {
 		return e
 	}
-	fmt.Printf("%d/%d enriched; reports in %s\n", len(records), len(ips), *dir)
+	fmt.Printf("%d/%d enriched, %d skipped by OpenASN; reports in %s\n", len(records), len(query), len(skipped), *dir)
 	if failed != nil {
 		return failed
 	}
-	if len(records) != len(ips) {
+	if len(records) != len(query) {
 		return errors.New("partial lookup; inspect unavailable rows")
 	}
 	return nil
