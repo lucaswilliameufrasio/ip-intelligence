@@ -45,7 +45,7 @@ Dentro de `go/`, com o token configurado:
 
 Use um evento por linha: TXT com um IP ou CSV separado por vírgulas com cabeçalho `ip`, `clientIp` ou `httpRequest.clientIp`. Repetições contam para a frequência. `attack_*` identifica a amostra de entrada e `control_*` a comparação opcional. Esses nomes não indicam uma classificação automática.
 
-A CLI deduplica a união das amostras antes de consultar. `-max-ips` limita os IPs únicos (padrão 10.000), `-batch` define o tamanho do lote (padrão 100, máximo 1.000) e `-pause` controla o intervalo (padrão 250 ms). Cada IP pode consumir cota individualmente. Respostas 429 ou 5xx permitem até duas novas tentativas, que podem consumir cota adicional. Não há cache entre execuções.
+A CLI deduplica a união das amostras antes de consultar. `-max-ips` limita os IPs enviados ao IPinfo (padrão 10.000); acima dele a execução para antes de qualquer consulta, e `-dry-run` apenas avisa. `-batch` define o tamanho do lote (padrão 100, máximo 1.000) e `-pause` controla o intervalo (padrão 250 ms). Cada IP pode consumir cota individualmente. Respostas 429 ou 5xx permitem até duas novas tentativas, que podem consumir cota adicional. Não há cache entre execuções.
 
 | Arquivo | Conteúdo |
 |---|---|
@@ -57,7 +57,7 @@ Use um diretório por execução: arquivos de mesmo nome são substituídos. Em 
 
 #### Classificação offline com OpenASN (opcional)
 
-`-openasn DIR` classifica cada IP localmente com o [OpenASN](https://github.com/openasn/openasn) (dados CC0, perfil `core-v1`): `residential_isp`, `mobile`, `business`, `hosting`, `vpn`, `enterprise_gateway`, `education`, `government`, `private`, `cgnat` ou `unknown`. Nenhum IP sai da máquina e não há consumo de cota. Baixe uma versão semanal fixa, que não é reescrita:
+`-openasn DIR` classifica cada IP localmente com o [OpenASN](https://github.com/openasn/openasn) (dados CC0, perfil `core-v1`): `residential_isp`, `mobile`, `business`, `hosting`, `vpn`, `enterprise_gateway`, `education`, `government` ou `unknown`. O OpenASN também tem `private` e `cgnat`, mas a CLI descarta esses endereços na leitura, então eles nunca aparecem nem podem ser usados em `-skip-verdicts`. Nenhum IP sai da máquina e não há consumo de cota. Baixe uma versão semanal fixa, que não é reescrita:
 
 ```sh
 mkdir -p ~/openasn && cd ~/openasn
@@ -79,15 +79,35 @@ Os IPs pulados continuam no relatório com `status` `skipped_openasn`, campos do
 
 Numa avaliação com listas públicas de origem conhecida (base `v2026.12.20`), `hosting,vpn` pulou 91% dos IPs de AWS EC2, 86% dos servidores do Mullvad e 58% das saídas Tor, e 4,4% das sondas RIPE Atlas domésticas, que ficam sem os dados do IPinfo. Não pule `residential_isp` nem `business`: é ali que estão Tor em conexão doméstica, proxy residencial e VPN em hospedagens pequenas, que só o IPinfo indica.
 
+Para usar só o OpenASN, sem token e sem nenhuma consulta, use `-offline`. Todos os IPs saem com `status` e `plan` iguais a `offline`, e `-max-ips` não se aplica:
+
+```sh
+./ip-intel -input eventos.csv -control controle.txt -openasn ~/openasn -offline -out report-offline
+```
+
+Todo relatório traz em `summary.json` o bloco `asn_concentration`, que costuma separar as amostras melhor que o veredito. Para cada amostra (`attack` e `control`): `distinct_asns`, `ips_with_asn`, `events_with_asn`, a fatia dos 3 e dos 10 maiores ASNs em eventos (`top3_event_share`, `top10_event_share`) e em IPs (`top3_ip_share`, `top10_ip_share`), e os 20 ASNs com mais eventos. Cada um traz `event_share`, `ip_share`, `other_event_share` (a fatia do mesmo ASN na outra amostra) e `event_share_ratio`, a razão entre as duas fatias, `null` quando o ASN não aparece na outra amostra. O ASN vem do IPinfo quando houver e do OpenASN nos demais casos; `asn_source` conta quantos IPs vieram de cada fonte e quantos ficaram sem ASN. A concentração muda em poucos dias: compare janelas curtas contra uma linha de base, não uma lista fixa de ASNs.
+
 Para comparar um relatório já gerado sem consultar o IPinfo, use `-from-report` com um `ips.csv` da CLI e um `-out` diferente do diretório dele:
 
 ```sh
 ./ip-intel -from-report report-max/ips.csv -openasn ~/openasn -out compare-max
 ```
 
-O modo grava `ips.csv` (colunas originais mais as do OpenASN), `groups.csv` só com as dimensões do OpenASN e `summary.json` com a mesma comparação. Não exige token nem acessa a rede. IPs com `status` diferente de `ok` entram como `ipinfo_unknown`. A classificação do OpenASN reflete a base baixada, não a data do relatório: para relatórios antigos, prefira a versão semanal mais próxima de `observed_at`.
+Para experimentar o fluxo sem um relatório real, gere um `ips.csv` mínimo no formato da CLI:
 
-O OpenASN não detecta proxy residencial nem Tor ou iCloud Private Relay (fontes Tier B, fora desta integração). `residential_isp` é ausência de evidência de infraestrutura, não prova de usuário legítimo. `unknown` cobre backbone tier-1 e ASNs mistos de propósito. Não bloqueie `mobile` ou `cgnat` só pelo veredito. `asn_bad_asn` indica apenas presença numa lista de hospedagem, não abuso.
+```sh
+mkdir -p exemplo-report
+printf '%s\n' \
+  'ip,attack_events,control_events,status,observed_at,plan,asn,as_name,as_domain,as_type,country_code,region,city,carrier,prefix_bucket,is_hosting,is_mobile,is_anonymous,is_vpn,is_proxy,is_tor,is_relay,is_res_proxy,privacy_service,proxy_last_seen,proxy_percent_days_seen' \
+  '8.8.8.8,3,0,ok,2026-12-01T00:00:00Z,max,AS15169,Google LLC,google.com,hosting,US,,,,8.8.8.0/24,true,false,false,false,false,false,false,false,,,' \
+  '1.1.1.1,1,2,ok,2026-12-01T00:00:00Z,max,AS13335,Cloudflare,cloudflare.com,hosting,US,,,,1.1.1.0/24,true,false,false,false,false,false,false,false,,,' \
+  > exemplo-report/ips.csv
+./ip-intel -from-report exemplo-report/ips.csv -openasn ~/openasn -out exemplo-compare
+```
+
+O modo grava `ips.csv` (colunas originais mais as do OpenASN), `groups.csv` só com as dimensões do OpenASN e `summary.json` com a mesma comparação e `asn_concentration`. Relatórios gerados com `-openasn` ou `-offline` já têm as colunas do OpenASN e são recusados. Não exige token nem acessa a rede. IPs com `status` diferente de `ok` entram como `ipinfo_unknown`. A classificação do OpenASN reflete a base baixada, não a data do relatório: para relatórios antigos, prefira a versão semanal mais próxima de `observed_at`.
+
+O OpenASN não detecta proxy residencial nem Tor ou iCloud Private Relay (fontes Tier B, fora desta integração). `residential_isp` é ausência de evidência de infraestrutura, não prova de usuário legítimo. `unknown` cobre backbone tier-1 e ASNs mistos de propósito. Não bloqueie `mobile` só pelo veredito. `asn_bad_asn` indica apenas presença numa lista de hospedagem, não abuso.
 
 Para conferir o leitor contra o painel oficial, rode em `go/` com o [`spotchecks.yml`](https://github.com/openasn/openasn/blob/main/spotchecks.yml) sem alterações: `OPENASN_DIR=~/openasn OPENASN_SPOTCHECKS=caminho/spotchecks.yml go test -count=1 -run Spotchecks -v ./internal/openasn/`.
 

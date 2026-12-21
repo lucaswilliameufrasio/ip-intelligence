@@ -272,7 +272,7 @@ func TestSkipVerdicts(t *testing.T) {
 		"unknown verdict": {"-input", input, "-openasn", data, "-skip-verdicts", "hosting,tor_exit", "-dry-run"},
 		"cgnat":           {"-input", input, "-openasn", data, "-skip-verdicts", "cgnat", "-dry-run"},
 		"from-report":     {"-from-report", input, "-openasn", data, "-skip-verdicts", "hosting"},
-		"limit on query":  {"-input", input, "-openasn", data, "-skip-verdicts", "unknown", "-max-ips", "1", "-dry-run"},
+		"limit on query":  {"-input", input, "-openasn", data, "-skip-verdicts", "unknown", "-max-ips", "1", "-out", filepath.Join(dir, "limit")},
 	} {
 		if err := Run(args, s.URL); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -314,5 +314,82 @@ func TestSkipVerdicts(t *testing.T) {
 	groups, _ := os.ReadFile(filepath.Join(out, "groups.csv"))
 	if !strings.Contains(string(groups), "status,skipped_openasn,2,0,2,0\n") {
 		t.Fatal(string(groups))
+	}
+}
+
+func TestOfflineAndASNConcentration(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "openasn")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{
+		"openasn-ipv4.bin": oasnArtifact(4, [][3]any{{"8.8.8.0", "8.8.8.255", uint32(15169)}, {"9.9.9.0", "9.9.9.255", uint32(19281)}}),
+		"openasn-ipv6.bin": oasnArtifact(6, nil),
+	} {
+		if err := os.WriteFile(filepath.Join(data, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := filepath.Join(dir, "input.txt")
+	control := filepath.Join(dir, "control.txt")
+	// attack: AS15169 3 events on 2 IPs, AS19281 1 event, 1.1.1.1 has no ASN.
+	os.WriteFile(input, []byte("8.8.8.8\n8.8.8.8\n8.8.8.9\n9.9.9.9\n1.1.1.1\n"), 0600)
+	os.WriteFile(control, []byte("9.9.9.9\n9.9.9.10\n8.8.8.8\n"), 0600)
+	var requests atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1) }))
+	defer s.Close()
+	t.Setenv("IPINFO_TOKEN", "")
+	for name, args := range map[string][]string{
+		"no openasn":   {"-input", input, "-offline", "-dry-run"},
+		"with skip":    {"-input", input, "-openasn", data, "-offline", "-skip-verdicts", "hosting", "-dry-run"},
+		"from-report":  {"-from-report", input, "-openasn", data, "-offline"},
+		"skip private": {"-input", input, "-openasn", data, "-skip-verdicts", "private", "-dry-run"},
+	} {
+		if err := Run(args, s.URL); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Over the cost guard: dry-run warns, a real run with lookups stops.
+	if err := Run([]string{"-input", input, "-max-ips", "1", "-dry-run"}, s.URL); err != nil {
+		t.Fatal("dry-run aborted over -max-ips:", err)
+	}
+	// Offline ignores the cost guard because nothing is looked up.
+	out := filepath.Join(dir, "report")
+	if err := Run([]string{"-input", input, "-control", control, "-openasn", data, "-offline", "-max-ips", "1", "-out", out}, s.URL); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 0 {
+		t.Fatal("offline run contacted the provider")
+	}
+	raw, _ := os.ReadFile(filepath.Join(out, "ips.csv"))
+	rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+	if err != nil || len(rows) != 6 || rows[1][3] != "offline" || rows[1][5] != "offline" {
+		t.Fatal(rows, err)
+	}
+	var summary struct {
+		Conc struct {
+			Source  map[string]int `json:"asn_source"`
+			Attack  ASNSample      `json:"attack"`
+			Control ASNSample      `json:"control"`
+		} `json:"asn_concentration"`
+	}
+	raw, _ = os.ReadFile(filepath.Join(out, "summary.json"))
+	if err := json.Unmarshal(raw, &summary); err != nil {
+		t.Fatal(err)
+	}
+	c := summary.Conc
+	if c.Source["openasn"] != 4 || c.Source["none"] != 1 {
+		t.Fatalf("%+v", c.Source)
+	}
+	at := c.Attack
+	if at.DistinctASNs != 2 || at.IPs != 3 || at.Events != 4 || at.Top3EventShare != 1 || len(at.Top) != 2 ||
+		at.Top[0].ASN != "AS15169" || at.Top[0].Events != 3 || at.Top[0].EventShare != 0.75 || at.Top[0].IPShare != 0.6667 ||
+		at.Top[0].OtherEventShare != 0.3333 || at.Top[0].EventShareRatio == nil || *at.Top[0].EventShareRatio != 2.25 {
+		t.Fatalf("%+v %+v", at, at.Top[0])
+	}
+	ct := c.Control
+	if ct.DistinctASNs != 2 || ct.Top[0].ASN != "AS19281" || ct.Top[0].EventShare != 0.6667 || *ct.Top[0].EventShareRatio != 2.6667 {
+		t.Fatalf("%+v", ct)
 	}
 }

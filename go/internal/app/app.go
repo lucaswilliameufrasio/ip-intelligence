@@ -35,12 +35,13 @@ func Run(args []string, base string) error {
 	oasnDir := fs.String("openasn", "", "optional OpenASN release directory for offline classification")
 	prior := fs.String("from-report", "", "compare a previous ips.csv with OpenASN offline (requires -openasn)")
 	skipList := fs.String("skip-verdicts", "", "comma-separated OpenASN verdicts not sent to IPinfo, e.g. hosting,vpn (requires -openasn)")
+	offline := fs.Bool("offline", false, "classify with OpenASN only and never contact IPinfo (requires -openasn)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *prior != "" {
-		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun || *skipList != "" {
-			return errors.New("-from-report excludes -input, -control, -dry-run and -skip-verdicts")
+		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun || *skipList != "" || *offline {
+			return errors.New("-from-report excludes -input, -control, -dry-run, -skip-verdicts and -offline")
 		}
 		var db *openasn.DB
 		if *oasnDir != "" {
@@ -65,6 +66,9 @@ func Run(args []string, base string) error {
 	}
 	if len(skip) > 0 && *oasnDir == "" {
 		return errors.New("-skip-verdicts requires -openasn")
+	}
+	if *offline && (*oasnDir == "" || len(skip) > 0) {
+		return errors.New("-offline requires -openasn and excludes -skip-verdicts")
 	}
 	a, badA, e := input.Load(*in)
 	if e != nil {
@@ -101,17 +105,18 @@ func Run(args []string, base string) error {
 	}
 	// query holds the IPs sent to IPinfo; skipped keeps the rest.
 	query, skipped := ips, map[string]bool{}
-	if len(skip) > 0 {
+	if len(skip) > 0 || *offline {
 		query = nil
 		for _, ip := range ips {
-			if skip[oasn.Lookup(netip.MustParseAddr(ip)).Verdict] {
+			if *offline || skip[oasn.Lookup(netip.MustParseAddr(ip)).Verdict] {
 				skipped[ip] = true
 			} else {
 				query = append(query, ip)
 			}
 		}
 	}
-	if len(query) > *limit {
+	overLimit := len(query) > *limit
+	if overLimit && !*dryRun {
 		return fmt.Errorf("%d IPs to look up exceed -max-ips %d", len(query), *limit)
 	}
 	if *dryRun {
@@ -120,6 +125,9 @@ func Run(args []string, base string) error {
 			batches = 1 + (len(query)-1)/(*batch)
 		}
 		fmt.Printf("%d unique IPs, %d to look up, %d skipped by OpenASN, %d batches before retries, %d invalid input rows, %d invalid control rows\n", len(ips), len(query), len(skipped), batches, badA, badB)
+		if overLimit {
+			fmt.Printf("WARNING: %d IPs to look up exceed -max-ips %d; a real run would stop before any lookup\n", len(query), *limit)
+		}
 		if oasn != nil {
 			verdicts := map[string]*report.Counts{}
 			for _, ip := range ips {
@@ -136,6 +144,13 @@ func Run(args []string, base string) error {
 			}
 		}
 		return nil
+	}
+	skipStatus := "skipped_openasn"
+	if *offline {
+		skipStatus = "offline"
+	}
+	if *offline {
+		*plan = "offline"
 	}
 	token := strings.TrimSpace(os.Getenv("IPINFO_TOKEN"))
 	if token == "" && len(query) > 0 {
@@ -172,13 +187,14 @@ func Run(args []string, base string) error {
 		header = append(header, oasnColumns...)
 		cmp = newComparer(oasn, groups)
 	}
+	asns := newASNStats()
 	rows := [][]string{}
 	for _, ip := range ips {
 		r, ok := records[ip]
 		status := "ok"
 		switch {
 		case skipped[ip]:
-			status = "skipped_openasn"
+			status = skipStatus
 		case !ok:
 			status = "unavailable"
 		}
@@ -187,9 +203,13 @@ func Run(args []string, base string) error {
 			report.Add(groups[g], v, a[ip], b[ip])
 		}
 		row := []string{ip, strconv.Itoa(a[ip]), strconv.Itoa(b[ip]), status, r.ObservedAt, *plan, r.ASN, r.ASName, r.ASDomain, r.ASType, r.Country, r.Region, r.City, r.Carrier, ipinfo.Prefix(ip), report.Val(r.Hosting), report.Val(r.Mobile), report.Val(r.Anonymous), report.Val(r.VPN), report.Val(r.Proxy), report.Val(r.Tor), report.Val(r.Relay), report.Val(r.Residential), r.ProxyName, r.LastSeen, report.IntVal(r.Days)}
+		oasnASN := ""
 		if cmp != nil {
-			row = append(row, cmp.add(ip, a[ip], b[ip], r.ASN, map[string]string{"hosting": report.Val(r.Hosting), "vpn": report.Val(r.VPN), "mobile": report.Val(r.Mobile)})...)
+			cols := cmp.add(ip, a[ip], b[ip], r.ASN, map[string]string{"hosting": report.Val(r.Hosting), "vpn": report.Val(r.VPN), "mobile": report.Val(r.Mobile)})
+			oasnASN = cols[2]
+			row = append(row, cols...)
 		}
+		asns.add(r.ASN, oasnASN, a[ip], b[ip])
 		rows = append(rows, row)
 	}
 	if e = report.WriteCSV(filepath.Join(*dir, "ips.csv"), header, rows); e != nil {
@@ -205,6 +225,7 @@ func Run(args []string, base string) error {
 	if len(skip) > 0 {
 		summary["skip_verdicts"] = sortedKeys(skip)
 	}
+	summary["asn_concentration"] = asns.summary()
 	p := filepath.Join(*dir, "summary.json")
 	if e = report.WriteReport(p, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
@@ -213,7 +234,11 @@ func Run(args []string, base string) error {
 	}); e != nil {
 		return e
 	}
-	fmt.Printf("%d/%d enriched, %d skipped by OpenASN; reports in %s\n", len(records), len(query), len(skipped), *dir)
+	if *offline {
+		fmt.Printf("%d IPs classified offline; reports in %s\n", len(ips), *dir)
+	} else {
+		fmt.Printf("%d/%d enriched, %d skipped by OpenASN; reports in %s\n", len(records), len(query), len(skipped), *dir)
+	}
 	if failed != nil {
 		return failed
 	}

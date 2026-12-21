@@ -31,6 +31,9 @@ func parseSkip(list string) (map[string]bool, error) {
 	for _, v := range strings.Split(list, ",") {
 		v = strings.TrimSpace(v)
 		if !skippable[v] {
+			if v == "private" || v == "cgnat" {
+				return nil, fmt.Errorf("-skip-verdicts %q: input already discards private and CGNAT addresses", v)
+			}
 			return nil, fmt.Errorf("unknown OpenASN verdict %q in -skip-verdicts", v)
 		}
 		out[v] = true
@@ -164,6 +167,7 @@ func fromReport(path, dir string, db *openasn.DB) error {
 	cmp := newComparer(db, groups)
 	rows := [][]string{}
 	plans := map[string]int{}
+	asns := newASNStats()
 	skipped := 0
 	seen := map[string]bool{}
 	for {
@@ -190,7 +194,9 @@ func fromReport(path, dir string, db *openasn.DB) error {
 		if p, ok := col["plan"]; ok {
 			plans[row[p]]++
 		}
-		rows = append(rows, append(row, cmp.add(ip, attack, control, asn, flags)...))
+		cols := cmp.add(ip, attack, control, asn, flags)
+		asns.add(asn, cols[2], attack, control)
+		rows = append(rows, append(row, cols...))
 	}
 	if len(rows) == 0 {
 		return fmt.Errorf("%s has no valid rows", path)
@@ -206,6 +212,7 @@ func fromReport(path, dir string, db *openasn.DB) error {
 	}
 	s := map[string]any{"source_report": filepath.Base(path), "plans": plans, "unique_ips": len(rows), "skipped_rows": skipped, "groups": groups}
 	cmp.summary(s)
+	s["asn_concentration"] = asns.summary()
 	if err := report.WriteReport(filepath.Join(dir, "summary.json"), func(w io.Writer) error {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
