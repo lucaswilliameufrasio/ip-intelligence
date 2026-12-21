@@ -43,7 +43,7 @@ Dentro de `go/`, com o token configurado:
 ./ip-intel -help
 ```
 
-Use um evento por linha: TXT com um IP ou CSV separado por vírgulas com cabeçalho `ip`, `clientIp` ou `httpRequest.clientIp`. Repetições contam para a frequência. `attack_*` identifica a amostra de entrada e `control_*` a comparação opcional. Esses nomes não indicam uma classificação automática.
+Use um evento por linha: TXT com um IP ou CSV separado por vírgulas com cabeçalho `ip`, `clientIp` ou `httpRequest.clientIp`. Num CSV, uma coluna opcional `timestamp` ou `@timestamp` habilita a análise por tempo descrita abaixo. Repetições contam para a frequência. `attack_*` identifica a amostra de entrada e `control_*` a comparação opcional. Esses nomes não indicam uma classificação automática.
 
 A CLI deduplica a união das amostras antes de consultar. `-max-ips` limita os IPs enviados ao IPinfo (padrão 10.000); acima dele a execução para antes de qualquer consulta, e `-dry-run` apenas avisa. `-batch` define o tamanho do lote (padrão 100, máximo 1.000) e `-pause` controla o intervalo (padrão 250 ms). Cada IP pode consumir cota individualmente. Respostas 429 ou 5xx permitem até duas novas tentativas, que podem consumir cota adicional. Não há cache entre execuções.
 
@@ -54,6 +54,18 @@ A CLI deduplica a união das amostras antes de consultar. `-max-ips` limita os I
 | `summary.json` | Agregações, cobertura e contagem de linhas inválidas |
 
 Use um diretório por execução: arquivos de mesmo nome são substituídos. Em falha definitiva do provedor, a CLI interrompe os lotes, grava resultados parciais e termina com código 1. IPs sem resposta válida aparecem como `unavailable`. Verifique o código de saída antes de processar os arquivos.
+
+#### Análise por tempo (opcional)
+
+Quando o CSV de entrada ou de controle tem a coluna `timestamp` (ou `@timestamp`), a CLI aceita três formatos: RFC 3339 (`2026-12-21T14:05:06Z`), o formato do CloudWatch Logs Insights em UTC (`2026-12-21 14:05:06.000`) e época Unix em segundos ou milissegundos, como o campo `timestamp` dos logs do AWS WAF. Linhas com data inválida contam como inválidas. TXT e CSV sem a coluna seguem como antes.
+
+Com datas, o relatório ganha:
+
+- `windows.csv`: uma linha por janela e amostra, com `events`, `unique_ips`, `events_with_asn`, `distinct_asns`, `top_asn`, `top_asn_event_share`, `top3_event_share` e `top10_event_share`. As fatias são calculadas sobre os eventos com ASN, que vem do IPinfo quando houver e do OpenASN nos demais casos. `-window hour` (padrão) ou `-window day` define a janela, sempre em UTC.
+- Em `ips.csv`, as colunas `first_seen`, `last_seen`, `active_hours` (horas distintas com evento) e `max_events_per_hour`. Um IP com muitas horas ativas e pico baixo é o padrão que passa por limite de taxa.
+- Em `summary.json`, `window` e `time_range` com a primeira e a última data de cada amostra. `-dry-run` também mostra esse intervalo.
+
+Se só uma das amostras tiver datas, a outra não aparece em `windows.csv` e as colunas de tempo dos IPs refletem apenas os eventos datados.
 
 #### Classificação offline com OpenASN (opcional)
 

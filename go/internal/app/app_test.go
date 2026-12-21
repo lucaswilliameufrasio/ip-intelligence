@@ -393,3 +393,85 @@ func TestOfflineAndASNConcentration(t *testing.T) {
 		t.Fatalf("%+v", ct)
 	}
 }
+
+func TestTimedWindows(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "openasn")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{
+		"openasn-ipv4.bin": oasnArtifact(4, [][3]any{{"8.8.8.0", "8.8.8.255", uint32(15169)}, {"9.9.9.0", "9.9.9.255", uint32(19281)}}),
+		"openasn-ipv6.bin": oasnArtifact(6, nil),
+	} {
+		if err := os.WriteFile(filepath.Join(data, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := filepath.Join(dir, "attack.csv")
+	control := filepath.Join(dir, "control.txt")
+	os.WriteFile(input, []byte("ip,timestamp\n"+
+		"8.8.8.8,2026-12-20 10:00:00.000\n8.8.8.8,2026-12-20 10:00:00.000\n8.8.8.8,2026-12-20 10:00:00.000\n9.9.9.9,2026-12-20 10:30:00.000\n"+
+		"8.8.8.8,2026-12-20 11:00:00.000\n1.1.1.1,2026-12-21 09:00:00.000\n"), 0600)
+	os.WriteFile(control, []byte("9.9.9.9\n"), 0600)
+	t.Setenv("IPINFO_TOKEN", "")
+	if err := Run([]string{"-input", input, "-openasn", data, "-offline", "-window", "week", "-out", filepath.Join(dir, "x")}, ""); err == nil {
+		t.Fatal("invalid -window accepted")
+	}
+	out := filepath.Join(dir, "report")
+	if err := Run([]string{"-input", input, "-control", control, "-openasn", data, "-offline", "-out", out}, ""); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) [][]string {
+		raw, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	want := [][]string{
+		windowHeader,
+		{"2026-12-20T10:00:00Z", "attack", "4", "2", "4", "2", "AS15169", "0.75", "1", "1"},
+		{"2026-12-20T11:00:00Z", "attack", "1", "1", "1", "1", "AS15169", "1", "1", "1"},
+		{"2026-12-21T09:00:00Z", "attack", "1", "1", "0", "0", "", "0", "0", "0"},
+	}
+	if got := read("windows.csv"); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("windows.csv\n got %v\nwant %v", got, want)
+	}
+	ips := read("ips.csv")
+	h := ips[0]
+	if strings.Join(h[len(h)-4:], ",") != "first_seen,last_seen,active_hours,max_events_per_hour" {
+		t.Fatal(h)
+	}
+	timing := map[string]string{}
+	for _, r := range ips[1:] {
+		timing[r[0]] = strings.Join(r[len(r)-4:], ",")
+	}
+	// 9.9.9.9 is also in the untimed control: its timing covers timed events only.
+	if timing["8.8.8.8"] != "2026-12-20T10:00:00Z,2026-12-20T11:00:00Z,2,3" || timing["9.9.9.9"] != "2026-12-20T10:30:00Z,2026-12-20T10:30:00Z,1,1" {
+		t.Fatal(timing)
+	}
+	if err := Run([]string{"-input", input, "-openasn", data, "-offline", "-window", "day", "-out", out}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if rows := read("windows.csv"); len(rows) != 3 || rows[1][0] != "2026-12-20T00:00:00Z" || rows[1][2] != "5" || rows[2][0] != "2026-12-21T00:00:00Z" {
+		t.Fatal(rows)
+	}
+	var summary map[string]any
+	raw, _ := os.ReadFile(filepath.Join(out, "summary.json"))
+	if err := json.Unmarshal(raw, &summary); err != nil || summary["window"] != "day" || fmt.Sprint(summary["time_range"]) != "map[attack:map[first:2026-12-20T10:00:00Z last:2026-12-21T09:00:00Z] control:<nil>]" {
+		t.Fatal(summary["window"], summary["time_range"], err)
+	}
+	// Untimed input writes no windows.csv and no timing columns.
+	plain := filepath.Join(dir, "plain")
+	if err := Run([]string{"-input", control, "-openasn", data, "-offline", "-out", plain}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(plain, "windows.csv")); !os.IsNotExist(err) {
+		t.Fatal("windows.csv written without timestamps")
+	}
+}

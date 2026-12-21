@@ -35,6 +35,7 @@ func Run(args []string, base string) error {
 	oasnDir := fs.String("openasn", "", "optional OpenASN release directory for offline classification")
 	prior := fs.String("from-report", "", "compare a previous ips.csv with OpenASN offline (requires -openasn)")
 	skipList := fs.String("skip-verdicts", "", "comma-separated OpenASN verdicts not sent to IPinfo, e.g. hosting,vpn (requires -openasn)")
+	window := fs.String("window", "hour", "windows.csv granularity when the input has a timestamp column: hour or day")
 	offline := fs.Bool("offline", false, "classify with OpenASN only and never contact IPinfo (requires -openasn)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -52,7 +53,7 @@ func Run(args []string, base string) error {
 		}
 		return fromReport(*prior, *dir, db)
 	}
-	if fs.NArg() != 0 || *in == "" || *batch < 1 || *batch > 1000 || *limit < 1 || *pause < 0 {
+	if fs.NArg() != 0 || *in == "" || *batch < 1 || *batch > 1000 || *limit < 1 || *pause < 0 || (*window != "hour" && *window != "day") {
 		return errors.New("invalid flags; see -help")
 	}
 	switch *plan {
@@ -70,14 +71,15 @@ func Run(args []string, base string) error {
 	if *offline && (*oasnDir == "" || len(skip) > 0) {
 		return errors.New("-offline requires -openasn and excludes -skip-verdicts")
 	}
-	a, badA, e := input.Load(*in)
+	a, evA, badA, e := input.LoadTimed(*in)
 	if e != nil {
 		return e
 	}
 	b := map[string]int{}
+	var evB []input.Event
 	badB := 0
 	if *control != "" {
-		b, badB, e = input.Load(*control)
+		b, evB, badB, e = input.LoadTimed(*control)
 		if e != nil {
 			return e
 		}
@@ -125,6 +127,9 @@ func Run(args []string, base string) error {
 			batches = 1 + (len(query)-1)/(*batch)
 		}
 		fmt.Printf("%d unique IPs, %d to look up, %d skipped by OpenASN, %d batches before retries, %d invalid input rows, %d invalid control rows\n", len(ips), len(query), len(skipped), batches, badA, badB)
+		if r := timeRange(append(append([]input.Event{}, evA...), evB...)); r != nil {
+			fmt.Printf("timestamps: %s to %s (%d attack, %d control events)\n", r["first"], r["last"], len(evA), len(evB))
+		}
 		if overLimit {
 			fmt.Printf("WARNING: %d IPs to look up exceed -max-ips %d; a real run would stop before any lookup\n", len(query), *limit)
 		}
@@ -187,6 +192,12 @@ func Run(args []string, base string) error {
 		header = append(header, oasnColumns...)
 		cmp = newComparer(oasn, groups)
 	}
+	timed := evA != nil || evB != nil
+	tix := timings(evA, evB)
+	if timed {
+		header = append(header, timingColumns...)
+	}
+	asnOf := map[string]string{}
 	asns := newASNStats()
 	rows := [][]string{}
 	for _, ip := range ips {
@@ -210,6 +221,13 @@ func Run(args []string, base string) error {
 			row = append(row, cols...)
 		}
 		asns.add(r.ASN, oasnASN, a[ip], b[ip])
+		asnOf[ip] = r.ASN
+		if asnOf[ip] == "" {
+			asnOf[ip] = oasnASN
+		}
+		if timed {
+			row = append(row, tix.columns(ip)...)
+		}
 		rows = append(rows, row)
 	}
 	if e = report.WriteCSV(filepath.Join(*dir, "ips.csv"), header, rows); e != nil {
@@ -226,6 +244,13 @@ func Run(args []string, base string) error {
 		summary["skip_verdicts"] = sortedKeys(skip)
 	}
 	summary["asn_concentration"] = asns.summary()
+	if timed {
+		if e = writeWindows(filepath.Join(*dir, "windows.csv"), *window, asnOf, map[string][]input.Event{"attack": evA, "control": evB}); e != nil {
+			return e
+		}
+		summary["window"] = *window
+		summary["time_range"] = map[string]any{"attack": timeRange(evA), "control": timeRange(evB)}
+	}
 	p := filepath.Join(*dir, "summary.json")
 	if e = report.WriteReport(p, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
