@@ -55,6 +55,12 @@ A CLI deduplica a união das amostras antes de consultar. `-max-ips` limita os I
 
 Use um diretório por execução: arquivos de mesmo nome são substituídos. Em falha definitiva do provedor, a CLI interrompe os lotes, grava resultados parciais e termina com código 1. IPs sem resposta válida aparecem como `unavailable`. Verifique o código de saída antes de processar os arquivos.
 
+#### IPs presentes nas duas amostras
+
+Com `-control`, `summary.json` registra em `overlap` quantos IPs estão nas duas amostras e quantos eventos de controle eles somam; `-dry-run` mostra o mesmo. Um atacante que cai na regra do controle distorce as razões entre as amostras. `-exclude-overlap` tira esses IPs do controle, inclusive de `windows.csv`, e mantém a amostra de entrada intacta. A execução falha se o controle ficar vazio.
+
+A opção também remove clientes legítimos que dividem o IP com o atacante, como em redes móveis com CGNAT, então o controle filtrado parece mais separado do ataque do que é. Compare o resultado com e sem a opção.
+
 #### Análise por tempo (opcional)
 
 Quando o CSV de entrada ou de controle tem a coluna `timestamp` (ou `@timestamp`), a CLI aceita três formatos: RFC 3339 (`2026-12-21T14:05:06Z`), o formato do CloudWatch Logs Insights em UTC (`2026-12-21 14:05:06.000`) e época Unix em segundos ou milissegundos, como o campo `timestamp` dos logs do AWS WAF. Linhas com data inválida contam como inválidas. TXT e CSV sem a coluna seguem como antes.

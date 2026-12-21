@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,13 +37,14 @@ func Run(args []string, base string) error {
 	prior := fs.String("from-report", "", "compare a previous ips.csv with OpenASN offline (requires -openasn)")
 	skipList := fs.String("skip-verdicts", "", "comma-separated OpenASN verdicts not sent to IPinfo, e.g. hosting,vpn (requires -openasn)")
 	window := fs.String("window", "hour", "windows.csv granularity when the input has a timestamp column: hour or day")
+	exclude := fs.Bool("exclude-overlap", false, "drop from the control sample every IP that is also in -input (requires -control)")
 	offline := fs.Bool("offline", false, "classify with OpenASN only and never contact IPinfo (requires -openasn)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *prior != "" {
-		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun || *skipList != "" || *offline {
-			return errors.New("-from-report excludes -input, -control, -dry-run, -skip-verdicts and -offline")
+		if fs.NArg() != 0 || *in != "" || *control != "" || *dryRun || *skipList != "" || *offline || *exclude {
+			return errors.New("-from-report excludes -input, -control, -dry-run, -skip-verdicts, -offline and -exclude-overlap")
 		}
 		var db *openasn.DB
 		if *oasnDir != "" {
@@ -71,6 +73,9 @@ func Run(args []string, base string) error {
 	if *offline && (*oasnDir == "" || len(skip) > 0) {
 		return errors.New("-offline requires -openasn and excludes -skip-verdicts")
 	}
+	if *exclude && *control == "" {
+		return errors.New("-exclude-overlap requires -control")
+	}
 	a, evA, badA, e := input.LoadTimed(*in)
 	if e != nil {
 		return e
@@ -82,6 +87,16 @@ func Run(args []string, base string) error {
 		b, evB, badB, e = input.LoadTimed(*control)
 		if e != nil {
 			return e
+		}
+	}
+	shared, sharedEvents := overlap(a, b)
+	if *exclude {
+		for ip := range shared {
+			delete(b, ip)
+		}
+		evB = slices.DeleteFunc(evB, func(ev input.Event) bool { return shared[ev.IP] })
+		if len(b) == 0 {
+			return errors.New("control sample is empty after -exclude-overlap")
 		}
 	}
 	union := map[string]bool{}
@@ -129,6 +144,13 @@ func Run(args []string, base string) error {
 		fmt.Printf("%d unique IPs, %d to look up, %d skipped by OpenASN, %d batches before retries, %d invalid input rows, %d invalid control rows\n", len(ips), len(query), len(skipped), batches, badA, badB)
 		if r := timeRange(append(append([]input.Event{}, evA...), evB...)); r != nil {
 			fmt.Printf("timestamps: %s to %s (%d attack, %d control events)\n", r["first"], r["last"], len(evA), len(evB))
+		}
+		if len(shared) > 0 {
+			action := "kept; see -exclude-overlap"
+			if *exclude {
+				action = "removed from control"
+			}
+			fmt.Printf("overlap: %d IPs in both samples, %d control events (%s)\n", len(shared), sharedEvents, action)
 		}
 		if overLimit {
 			fmt.Printf("WARNING: %d IPs to look up exceed -max-ips %d; a real run would stop before any lookup\n", len(query), *limit)
@@ -243,6 +265,9 @@ func Run(args []string, base string) error {
 	if len(skip) > 0 {
 		summary["skip_verdicts"] = sortedKeys(skip)
 	}
+	if *control != "" {
+		summary["overlap"] = map[string]any{"ips": len(shared), "control_events": sharedEvents, "excluded_from_control": *exclude}
+	}
 	summary["asn_concentration"] = asns.summary()
 	if timed {
 		if e = writeWindows(filepath.Join(*dir, "windows.csv"), *window, asnOf, map[string][]input.Event{"attack": evA, "control": evB}); e != nil {
@@ -293,4 +318,16 @@ func writeGroups(path string, groups map[string]map[string]*report.Counts) error
 		return rows[i][1] < rows[j][1]
 	})
 	return report.WriteCSV(path, strings.Split("dimension,value,attack_unique_ips,control_unique_ips,attack_events,control_events", ","), rows)
+}
+
+// overlap returns the IPs present in both samples and their control events.
+func overlap(attack, control map[string]int) (map[string]bool, int) {
+	shared, events := map[string]bool{}, 0
+	for ip, n := range control {
+		if attack[ip] > 0 {
+			shared[ip] = true
+			events += n
+		}
+	}
+	return shared, events
 }

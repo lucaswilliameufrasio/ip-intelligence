@@ -475,3 +475,84 @@ func TestTimedWindows(t *testing.T) {
 		t.Fatal("windows.csv written without timestamps")
 	}
 }
+
+func TestExcludeOverlap(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "openasn")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{
+		"openasn-ipv4.bin": oasnArtifact(4, [][3]any{{"8.8.8.0", "8.8.8.255", uint32(15169)}, {"9.9.9.0", "9.9.9.255", uint32(19281)}}),
+		"openasn-ipv6.bin": oasnArtifact(6, nil),
+	} {
+		if err := os.WriteFile(filepath.Join(data, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	attack := write("attack.csv", "ip,timestamp\n8.8.8.8,2026-12-20 10:00:00.000\n8.8.8.8,2026-12-20 10:00:00.000\n")
+	control := write("control.csv", "ip,timestamp\n8.8.8.8,2026-12-20 10:00:00.000\n8.8.8.8,2026-12-20 11:00:00.000\n9.9.9.9,2026-12-20 10:00:00.000\n")
+	same := write("same.csv", "ip\n8.8.8.8\n")
+	t.Setenv("IPINFO_TOKEN", "")
+	base := []string{"-openasn", data, "-offline", "-exclude-overlap", "-out", filepath.Join(dir, "rejected")}
+	for name, args := range map[string][]string{
+		"no control":    append([]string{"-input", attack}, base...),
+		"empty control": append([]string{"-input", attack, "-control", same}, base...),
+		"from-report":   {"-from-report", attack, "-openasn", data, "-exclude-overlap"},
+	} {
+		if err := Run(args, ""); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	type summary struct {
+		Control int `json:"control_unique_ips"`
+		Overlap struct {
+			IPs      int  `json:"ips"`
+			Events   int  `json:"control_events"`
+			Excluded bool `json:"excluded_from_control"`
+		} `json:"overlap"`
+		Conc struct {
+			Attack  ASNSample `json:"attack"`
+			Control ASNSample `json:"control"`
+		} `json:"asn_concentration"`
+	}
+	run := func(name string, extra ...string) (summary, string) {
+		out := filepath.Join(dir, name)
+		if err := Run(append([]string{"-input", attack, "-control", control, "-openasn", data, "-offline", "-out", out}, extra...), ""); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(out, "summary.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s summary
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+		windows, err := os.ReadFile(filepath.Join(out, "windows.csv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, string(windows)
+	}
+	// Without the flag the overlap is only reported.
+	s, windows := run("kept")
+	if s.Control != 2 || s.Overlap.IPs != 1 || s.Overlap.Events != 2 || s.Overlap.Excluded || s.Conc.Control.Events != 3 || !strings.Contains(windows, "T11:00:00Z,control,1,") {
+		t.Fatalf("%+v\n%s", s, windows)
+	}
+	s, windows = run("excluded", "-exclude-overlap")
+	if s.Control != 1 || s.Overlap.IPs != 1 || s.Overlap.Events != 2 || !s.Overlap.Excluded || s.Conc.Control.Events != 1 || s.Conc.Control.Top[0].ASN != "AS19281" {
+		t.Fatalf("%+v", s)
+	}
+	// The attack sample is untouched and its ASN no longer appears in control.
+	if s.Conc.Attack.Events != 2 || s.Conc.Attack.Top[0].OtherEventShare != 0 || strings.Contains(windows, "T11:00:00Z") || !strings.Contains(windows, "T10:00:00Z,control,1,1,") {
+		t.Fatalf("%+v\n%s", s, windows)
+	}
+}
