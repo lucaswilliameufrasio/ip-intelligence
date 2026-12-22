@@ -3,6 +3,7 @@ mod handlers;
 mod ip;
 mod limits;
 mod metrics;
+mod openasn;
 mod provider;
 mod router;
 mod singleflight;
@@ -24,6 +25,7 @@ struct App {
     provider: Provider,
     cache: Cache<IpAddr, Value>,
     flights: SingleFlight,
+    openasn: Option<Arc<openasn::Db>>,
 }
 
 impl App {
@@ -46,6 +48,7 @@ impl App {
                 .time_to_live(Duration::from_secs(config.ttl))
                 .build(),
             flights: SingleFlight::default(),
+            openasn: None,
         })
     }
 
@@ -72,8 +75,13 @@ impl App {
 
 pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load()?;
+    let openasn = match &config.openasn_dir {
+        Some(dir) => Some(Arc::new(openasn::Db::open(dir)?)),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
-    let app = App::new(config, "https://api.ipinfo.io")?;
+    let mut app = App::new(config, "https://api.ipinfo.io")?;
+    app.openasn = openasn;
     axum::serve(listener, router(app))
         .with_graceful_shutdown(shutdown_signal())
         .await?;

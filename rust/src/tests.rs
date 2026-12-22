@@ -325,6 +325,7 @@ fn test_app(base: &str) -> App {
             capacity: 100,
             concurrency: 4,
             listen: String::new(),
+            openasn_dir: None,
         },
         base,
     )
@@ -406,6 +407,7 @@ async fn http_auth_cache_and_contract() {
         assert_eq!(body["privacy_service"], "Service");
         assert_eq!(body["proxy_last_seen"], "2026-01-01");
         assert_eq!(body["proxy_percent_days_seen"], 42);
+        assert_eq!(body.get("openasn"), Some(&Value::Null));
         assert!(body["observed_at"].as_str().is_some());
         assert_eq!(
             state.hits("8.8.8.8").await,
@@ -487,4 +489,54 @@ async fn http_body_limit_is_1_mib_inclusive_including_chunked() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"], "provider lookup failed");
     assert_eq!(state.hits("200.160.2.3").await, 1);
+}
+
+#[tokio::test]
+async fn openasn_enriches_lookups_and_answers_without_the_provider() {
+    let (mock, disabled, client, state) = start_harness().await;
+    let get = |url: String| client.get(url).bearer_auth(TEST_KEY).send();
+    let response = get(disabled.url("/v1/ips/8.8.8.8/openasn")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_no_store(&response);
+
+    let dataset = openasn::tests::Dataset::sample();
+    let mut app = test_app(&mock.base);
+    app.openasn = Some(Arc::new(openasn::Db::open(&dataset.0).unwrap()));
+    let metrics = app.metrics.clone();
+    let service = TestServer::start(router(app)).await;
+
+    // 9.9.9.9 fails upstream; the offline route must not depend on it.
+    let response = get(service.url("/v1/ips/::ffff:9.9.9.9/openasn"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store(&response);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ip"], "9.9.9.9");
+    assert_eq!(body["openasn"]["verdict"], "vpn");
+    assert_eq!(state.hits("9.9.9.9").await, 0);
+    let response = get(service.url("/v1/ips/9.9.9.9")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+    for _ in 0..2 {
+        let body: Value = get(service.url("/v1/ips/8.8.8.8"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["asn"], "AS15169");
+        assert_eq!(body["openasn"]["verdict"], "hosting");
+        assert_eq!(body["openasn"]["sources"], json!(["x4b_dc"]));
+    }
+    assert_eq!(state.hits("8.8.8.8").await, 1);
+
+    let url = service.url("/v1/ips/8.8.8.8/openasn");
+    let response = client.get(url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = get(service.url("/v1/ips/10.0.0.1/openasn")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let metrics = metrics.render();
+    assert!(metrics.contains("ipintel_openasn_lookups_total 1\n"));
+    assert!(metrics.contains("ipintel_lookups_total 3\n"));
 }

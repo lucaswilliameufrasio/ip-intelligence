@@ -28,8 +28,12 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /ip-intelligence /usr/local/bin/ip-intelligence
+# OpenASN core-v1 data (CC0). Weekly releases are immutable: update both URLs and digests together.
+# --chmod also applies to the created directory, which needs the execute bit.
+ADD --chmod=555 --checksum=sha256:2b44c3f1285fa52e0eea780ac04a16f82bd175180c5e152294338cfb71827259 https://github.com/openasn/openasn/releases/download/v2026.12.20/openasn-ipv4.bin /usr/share/openasn/
+ADD --chmod=555 --checksum=sha256:a3d3b87d8e175333983e95c049b26b8d57f4b6f22883812f37c2242abcdf23cd https://github.com/openasn/openasn/releases/download/v2026.12.20/openasn-ipv6.bin /usr/share/openasn/
 USER 65532:65532
-ENV PORT=8080 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENV PORT=8080 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt OPENASN_DIR=/usr/share/openasn
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/$PORT; printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3; read -r proto status rest <&3; test \"$status\" = 200"]

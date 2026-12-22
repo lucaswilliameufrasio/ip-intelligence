@@ -9,6 +9,7 @@ pub(crate) struct Metrics {
     pub attempts: AtomicU64,
     pub errors: AtomicU64,
     pub circuit_rejections: AtomicU64,
+    pub openasn_lookups: AtomicU64,
     pub latency_us: AtomicU64,
 }
 
@@ -24,6 +25,7 @@ impl Metrics {
             ("provider_attempts", &self.attempts),
             ("lookup_errors", &self.errors),
             ("circuit_rejections", &self.circuit_rejections),
+            ("openasn_lookups", &self.openasn_lookups),
         ] {
             writeln!(
                 output,

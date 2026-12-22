@@ -1,4 +1,4 @@
-use std::{env, num::NonZeroU16};
+use std::{env, num::NonZeroU16, path::PathBuf};
 
 pub(crate) struct Config {
     pub token: String,
@@ -10,6 +10,7 @@ pub(crate) struct Config {
     pub capacity: u64,
     pub concurrency: usize,
     pub listen: String,
+    pub openasn_dir: Option<PathBuf>,
 }
 
 pub(crate) fn valid_service_key(key: &str) -> bool {
@@ -76,6 +77,9 @@ impl Config {
             .filter(|v| (1..=1024).contains(v))
             .ok_or("invalid MAX_CONCURRENT_LOOKUPS")?;
         let listen = address(env::var("LISTEN_ADDR").ok(), env::var("PORT").ok())?;
+        let openasn_dir = env::var_os("OPENASN_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
         Ok(Self {
             token,
             key,
@@ -86,6 +90,7 @@ impl Config {
             capacity,
             concurrency,
             listen,
+            openasn_dir,
         })
     }
 }

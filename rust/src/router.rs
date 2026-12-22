@@ -1,6 +1,6 @@
 use crate::{
     App,
-    handlers::{health, lookup, metrics},
+    handlers::{health, lookup, metrics, openasn},
 };
 use axum::{
     Router,
@@ -26,6 +26,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/ips/{ip}", get(lookup))
+        .route("/v1/ips/{ip}/openasn", get(openasn))
         .layer(middleware::from_fn(no_store_v1))
         .with_state(app)
 }

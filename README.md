@@ -12,7 +12,7 @@ Ferramentas independentes para enriquecer endereços IPv4 e IPv6 com dados do [I
 Na raiz, revise o [`mise.toml`](mise.toml), execute `mise trust` e `mise install`. Com o mise ativado no shell, `go version` deve mostrar **1.27.5** e `rustc --version`, **1.100.1**. Sem ativação, use `mise exec --` antes de cada comando.
 
 - `go/cmd/ip-intel` inicia a CLI. `go/internal` separa a execução (`app`), leitura (`input`), cliente HTTP (`ipinfo`), classificação offline (`openasn`) e saída (`report`).
-- `rust/src/main.rs` inicia a API. `lib.rs` monta o serviço; `config`, `router`, `handlers`, `ip`, `provider` e `singleflight` separam configuração, rotas, validação e consultas.
+- `rust/src/main.rs` inicia a API. `lib.rs` monta o serviço; `config`, `router`, `handlers`, `ip`, `provider`, `openasn` e `singleflight` separam configuração, rotas, validação, consultas e classificação offline.
 
 ## Experimente sem token
 
@@ -146,12 +146,13 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS -H "Authorization: Bearer $SERVICE_API_KEY" http://127.0.0.1:8080/v1/ips/8.8.8.8
 ```
 
-O [contrato OpenAPI 3.1](openapi.yaml) descreve parâmetros, respostas e exemplos. `GET /healthz` retorna `ok` sem consultar o provedor. `GET /v1/ips/{ip}` retorna IP, plano, horário, dados de rede e localização e indicadores de privacidade.
+O [contrato OpenAPI 3.1](openapi.yaml) descreve parâmetros, respostas e exemplos. `GET /healthz` retorna `ok` sem consultar o provedor. `GET /v1/ips/{ip}` retorna IP, plano, horário, dados de rede e localização e indicadores de privacidade. `GET /v1/ips/{ip}/openasn` responde só com a classificação local descrita em [OpenASN na API](#openasn-na-api-opcional).
 
 | HTTP | Significado |
 |---|---|
 | 400 | Endereço inválido ou fora dos intervalos aceitos |
 | 401 | Chave ausente ou inválida |
+| 404 | Em `/v1/ips/{ip}/openasn`, OpenASN não configurado |
 | 429 | Cota local do consumidor esgotada |
 | 502 | Falha do provedor ou dados indisponíveis |
 | 503 | Capacidade local esgotada, circuito aberto ou limite do provedor atingido |
@@ -165,11 +166,27 @@ O [contrato OpenAPI 3.1](openapi.yaml) descreve parâmetros, respostas e exemplo
 | `CACHE_MAX_ENTRIES` | `50000` |
 | `MAX_CONCURRENT_LOOKUPS` | `16` |
 | `REQUESTS_PER_MINUTE` | `600` por chave, por processo |
+| `OPENASN_DIR` | Vazio (desativado); na imagem Docker, `/usr/share/openasn` |
 | `ADDITIONAL_API_KEYS` | `[]` — array JSON de até 100 chaves distintas, com as mesmas regras da principal |
 
-Use uma chave adicional por consumidor e guarde o array como segredo. A janela de 60 segundos começa no início do serviço e reinicia na primeira chamada após expirar. Toda consulta autenticada conta, inclusive em cache e com IP inválido. `GET /metrics` exige a chave principal e expõe contadores Prometheus de consultas, falhas, cache, chamadas agrupadas, rejeições e tentativas HTTP, além da soma e contagem de latências. `ipintel_provider_attempts_total` inclui retentativas e não mede o saldo faturado pelo provedor. As métricas não incluem IPs ou credenciais.
+Use uma chave adicional por consumidor e guarde o array como segredo. A janela de 60 segundos começa no início do serviço e reinicia na primeira chamada após expirar. Toda consulta autenticada conta, inclusive em cache e com IP inválido. `GET /metrics` exige a chave principal e expõe contadores Prometheus de consultas, consultas ao endpoint do OpenASN, falhas, cache, chamadas agrupadas, rejeições e tentativas HTTP, além da soma e contagem de latências. `ipintel_provider_attempts_total` inclui retentativas e não mede o saldo faturado pelo provedor. As métricas não incluem IPs ou credenciais.
 
 A API repete uma vez erros de conexão e respostas 5xx sem `Retry-After`, com espera variável de 50 a 199 ms. Não repete 429. Após cinco falhas consecutivas de comunicação, HTTP ou decodificação, o serviço suspende novas consultas externas por 30 segundos e admite uma tentativa de recuperação. Resultados já em cache continuam disponíveis.
+
+### OpenASN na API (opcional)
+
+Com `OPENASN_DIR` apontando para o diretório baixado em [Classificação offline com OpenASN](#classificação-offline-com-openasn-opcional), a API carrega a base na memória ao iniciar. Se `SHA256SUMS` estiver no diretório, os dois artefatos precisam conferir. Base ausente ou inválida impede a inicialização.
+
+- `GET /v1/ips/{ip}` acrescenta o objeto `openasn` ao resultado do IPinfo. Sem a base, o campo é `null`. Uma falha do IPinfo continua retornando erro.
+- `GET /v1/ips/{ip}/openasn` usa só a base local: não consulta o IPinfo, não gasta a cota dele e funciona quando ele está fora do ar. Exige a mesma autenticação e conta em `REQUESTS_PER_MINUTE`.
+
+```sh
+curl -fsS -H "Authorization: Bearer $SERVICE_API_KEY" http://127.0.0.1:8080/v1/ips/8.8.8.8/openasn
+```
+
+O objeto traz `verdict`, `sources`, `asn`, `category`, `network_role`, `signals`, `lookup_status` e `built_at`, a data da base. `asn` fica vazio quando só uma faixa de VPN ou datacenter cobre o IP. Valem as mesmas limitações da CLI: a base não detecta proxy residencial, Tor nem relay. `IPINFO_TOKEN` continua obrigatório para iniciar o serviço.
+
+A imagem Docker já inclui a base `v2026.12.20`. Num teste local, a base elevou a memória do processo de cerca de 7 para 20 MiB. Para atualizar, troque a versão e os dois `--checksum` no [Dockerfile](Dockerfile) e publique uma nova imagem. Para desativar, defina `OPENASN_DIR` vazio. Fora da imagem, troque os arquivos e reinicie o serviço.
 
 ### Consultas simultâneas
 

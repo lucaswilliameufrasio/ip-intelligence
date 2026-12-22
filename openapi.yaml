@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
   title: IP Intelligence API
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     API de consulta de IP público com cache em memória. Expõe somente os
-    endpoints de saúde, consulta de IP e métricas do Prometheus.
+    endpoints de saúde, consulta de IP, classificação offline e métricas do
+    Prometheus.
 servers:
   - url: http://127.0.0.1:8080
     description: Endereço padrão local (LISTEN_ADDR pode alterar o bind).
@@ -102,6 +103,24 @@ paths:
                 privacy_service: Service
                 proxy_last_seen: "2026-01-01"
                 proxy_percent_days_seen: 42
+                openasn:
+                  verdict: hosting
+                  sources:
+                    - x4b_dc
+                  asn: AS15169
+                  category: hosting
+                  network_role: midsize_transit
+                  signals:
+                    bad_asn: true
+                    vpn_provider: false
+                    mobile_carrier: false
+                    enterprise_gw: false
+                    cdn: false
+                    hosting_extra: false
+                    vpn_range: false
+                    datacenter_range: true
+                  lookup_status: matched
+                  built_at: "2026-12-20T09:24:01Z"
         "400":
           description: >-
             Endereço inválido ou fora dos intervalos públicos aceitos.
@@ -183,6 +202,102 @@ paths:
                   summary: Rate limit do provedor
                   value:
                     error: provider rate limited
+  /v1/ips/{ip}/openasn:
+    get:
+      tags:
+        - IPs
+      summary: Classificar IP com a base local
+      description: >-
+        Classifica o endereço com a base OpenASN carregada na memória, sem
+        consultar o provedor. Aplica a mesma autenticação, cota por consumidor
+        e validação de IP de `/v1/ips/{ip}`.
+      operationId: classifyIp
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: ip
+          in: path
+          required: true
+          description: >-
+            Endereço IPv4 ou IPv6 público. IPv6 mapeado de IPv4 é interpretado
+            como IPv4.
+          schema:
+            type: string
+          example: 8.8.8.8
+      responses:
+        "200":
+          description: Classificação da base local.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAsnResponse"
+              example:
+                ip: 8.8.8.8
+                openasn:
+                  verdict: hosting
+                  sources:
+                    - x4b_dc
+                  asn: AS15169
+                  category: hosting
+                  network_role: midsize_transit
+                  signals:
+                    bad_asn: true
+                    vpn_provider: false
+                    mobile_carrier: false
+                    enterprise_gw: false
+                    cdn: false
+                    hosting_extra: false
+                    vpn_range: false
+                    datacenter_range: true
+                  lookup_status: matched
+                  built_at: "2026-12-20T09:24:01Z"
+        "400":
+          description: Endereço inválido ou fora dos intervalos públicos aceitos.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: public IPv4/IPv6 required
+        "401":
+          description: Chave ausente, inválida ou cabeçalho de autorização malformado.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: unauthorized
+        "404":
+          description: OpenASN não configurado neste serviço.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: openasn not enabled
+        "429":
+          description: Limite de requisições por consumidor excedido.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: consumer rate limit exceeded
   /metrics:
     get:
       tags:
@@ -238,6 +353,102 @@ components:
         error:
           type: string
           description: Mensagem de erro do serviço.
+    OpenAsnResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ip
+        - openasn
+      properties:
+        ip:
+          type: string
+          description: IP público normalizado.
+        openasn:
+          $ref: "#/components/schemas/OpenAsn"
+    OpenAsn:
+      type: object
+      description: Classificação offline do OpenASN com o perfil core-v1.
+      additionalProperties: false
+      required:
+        - verdict
+        - sources
+        - asn
+        - category
+        - network_role
+        - signals
+        - lookup_status
+        - built_at
+      properties:
+        verdict:
+          type: string
+          enum:
+            - residential_isp
+            - mobile
+            - business
+            - hosting
+            - vpn
+            - enterprise_gateway
+            - education
+            - government
+            - unknown
+          description: >-
+            Classificação da rede. `residential_isp` é ausência de evidência de
+            infraestrutura, não prova de usuário legítimo.
+        sources:
+          type: array
+          items:
+            type: string
+          description: Regras que produziram o veredito.
+        asn:
+          type: string
+          description: ASN na base; vazio quando só uma faixa cobre o IP ou nada o cobre.
+        category:
+          type: string
+          description: Categoria do ASN; vazia quando ausente na base.
+        network_role:
+          type: string
+          description: Papel do ASN na rede; vazio quando ausente na base.
+        signals:
+          type: object
+          description: >-
+            Evidências brutas. `bad_asn` indica presença numa lista de
+            hospedagem, não abuso.
+          additionalProperties: false
+          required:
+            - bad_asn
+            - vpn_provider
+            - mobile_carrier
+            - enterprise_gw
+            - cdn
+            - hosting_extra
+            - vpn_range
+            - datacenter_range
+          properties:
+            bad_asn:
+              type: boolean
+            vpn_provider:
+              type: boolean
+            mobile_carrier:
+              type: boolean
+            enterprise_gw:
+              type: boolean
+            cdn:
+              type: boolean
+            hosting_extra:
+              type: boolean
+            vpn_range:
+              type: boolean
+            datacenter_range:
+              type: boolean
+        lookup_status:
+          type: string
+          enum:
+            - matched
+            - unrouted
+        built_at:
+          type: string
+          format: date-time
+          description: Data de geração da base carregada.
     LookupResponse:
       type: object
       additionalProperties: false
@@ -265,6 +476,7 @@ components:
         - privacy_service
         - proxy_last_seen
         - proxy_percent_days_seen
+        - openasn
       properties:
         ip:
           type: string
@@ -369,3 +581,8 @@ components:
           description: >-
             Percentual de dias em que o proxy foi visto; null quando ausente
             no provedor.
+        openasn:
+          description: Classificação local; null quando o OpenASN não está configurado.
+          anyOf:
+            - $ref: "#/components/schemas/OpenAsn"
+            - type: "null"
